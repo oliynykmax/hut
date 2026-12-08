@@ -49,7 +49,6 @@ nav {
   padding: 0 24px; height: 48px;
 }
 nav .logo { font-family: var(--font); font-weight: 700; font-size: 16px; color: var(--text); }
-nav .logo span { color: var(--accent); }
 nav .links { display: flex; gap: 20px; font-size: 13px; }
 nav .links a { color: var(--dim); transition: color .15s; font-family: var(--font); }
 nav .links a:hover { color: var(--text); text-decoration: none; }
@@ -171,10 +170,6 @@ nav .links a:hover { color: var(--text); text-decoration: none; }
   padding: 32px 28px;
   display: flex; flex-direction: column; gap: 12px;
 }
-.features .card .icon {
-  font-size: 24px; font-family: var(--font);
-  color: var(--accent);
-}
 .features .card h3 {
   font-family: var(--font);
   font-size: 15px;
@@ -216,7 +211,7 @@ footer a:hover { color: var(--text); }
 <body>
 
 <nav>
-  <a href="#" class="logo"><span>🏠</span> hut</a>
+  <a href="#" class="logo">hut</a>
   <div class="links">
     <a href="#features">Features</a>
     <a href="https://github.com/oliynykmax/hut">GitHub</a>
@@ -258,54 +253,45 @@ Hello, world!
 
 <section id="features" class="features">
   <div class="card">
-    <span class="icon">⚡</span>
     <h3>Zero config</h3>
     <p>Drop a <code>main.c</code> and run. No CMakeLists.txt, no Makefiles, no build scripts. hut figures it out.</p>
   </div>
   <div class="card">
-    <span class="icon">📦</span>
     <h3>Package manager</h3>
     <p>Add dependencies with <code>hut add</code>. Resolves versions, fetches source, links automatically. One command, done.</p>
   </div>
   <div class="card">
-    <span class="icon">🔥</span>
     <h3>JIT compilation</h3>
     <p>Run C files instantly with <code>hut run --jit</code>. No binaries written — compiles in‑memory via libtcc.</p>
   </div>
   <div class="card">
-    <span class="icon">🎯</span>
     <h3>Compiler choice</h3>
     <p>GCC, Clang — your call. hut auto‑detects what's available and lets you pick. Or set it once and forget.</p>
   </div>
   <div class="card">
-    <span class="icon">🧩</span>
     <h3>Header‑only libs</h3>
     <p>Pulling a header‑only library? hut resolves includes, generates a unified header dir, and wires up -I flags.</p>
   </div>
   <div class="card">
-    <span class="icon">🔄</span>
     <h3>Self‑updating</h3>
     <p><code>hut upgrade</code> pulls the latest source, rebuilds, and replaces the binary — all in one command.</p>
   </div>
   <div class="card">
-    <span class="icon">🏗️</span>
     <h3>Workspaces</h3>
     <p>Run commands across multiple packages — add members, list them, execute shell commands in each.</p>
   </div>
   <div class="card">
-    <span class="icon">🧹</span>
     <h3>Clean &amp; fast</h3>
     <p>Rust under the hood. Parallel builds, incremental linking, <code>hut clean</code> to free space. No bloat.</p>
   </div>
   <div class="card">
-    <span class="icon">⌨️</span>
     <h3>Short aliases</h3>
     <p><code>hut b</code>, <code>hut i</code>, <code>hut a</code>, <code>hut rm</code>, <code>hut up</code>, <code>hut t</code> — short and muscle‑memory friendly.</p>
   </div>
 </section>
 
 <footer>
-  <p>Built with Rust. <a href="https://github.com/oliynykmax/hut">github.com/oliynykmax/hut</a></p>
+  <p><a href="https://github.com/oliynykmax/hut">github.com/oliynykmax/hut</a></p>
 </footer>
 
 <script>
