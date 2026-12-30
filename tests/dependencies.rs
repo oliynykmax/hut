@@ -47,6 +47,7 @@ impl Fixture {
 
     fn isolate(&self, command: &mut Command) {
         command
+            .env("HOME", self.root.path())
             .env(
                 "XDG_CONFIG_HOME",
                 self.index.parent().unwrap().parent().unwrap(),
@@ -176,13 +177,13 @@ fn dependency_cache_tracks_compiler_include_environment() {
         "#include <envheader.h>\nint value(void){return VALUE;}",
         "#include <stdio.h>\nint value(void); int main(void){printf(\"result=%d\\n\",value());}",
     );
-    for value in [7, 8, 7] {
-        let dir = fixture.root.path().join(value.to_string());
+    for (variable, value) in [("CPATH", 7), ("CPATH", 8), ("C_INCLUDE_PATH", 9)] {
+        let dir = fixture.root.path().join("headers with spaces");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("envheader.h"), format!("#define VALUE {value}\n")).unwrap();
         let output = fixture
             .command(&["run"])
-            .env("CPATH", &dir)
+            .env(variable, &dir)
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", stderr(&output));
@@ -592,6 +593,11 @@ fn only_the_root_resolves_its_test_dependencies() {
 fn patch_uses_the_current_git_revision_without_overwriting_edits() {
     let fixture = Fixture::new(INDEX);
     let demo = fixture.repo("demo");
+    fs::write(
+        demo.join("hut.toml"),
+        "[package]\nname = 'demo'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
     fs::write(demo.join("value.h"), "#define VALUE 11\n").unwrap();
     fixture.commit(&demo);
     fixture.git(&demo, &["tag", "v1.0.0"]);
@@ -622,6 +628,8 @@ fn patch_uses_the_current_git_revision_without_overwriting_edits() {
         "#define VALUE 22\n"
     );
     assert_eq!(fs::read_to_string(header).unwrap(), "#define VALUE 99\n");
+    fixture.success(&["link", updated.to_str().unwrap()]);
+    fixture.success(&["install"]);
 }
 
 #[test]
@@ -752,4 +760,236 @@ integrity = ""
     let pin = lock.get("demo").unwrap();
     assert_eq!(pin.source, original);
     assert_eq!(pin.integrity.len(), 64);
+}
+
+#[test]
+fn installs_a_locked_manifest_after_its_custom_index_entry_is_removed() {
+    let fixture = Fixture::new("[packages]");
+    let demo = fixture.repo("demo");
+    fs::write(
+        demo.join("hut.toml"),
+        "[package]\nname='demo'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    fixture.commit(&demo);
+    fixture.git(&demo, &["tag", "v1.0.0"]);
+    let repo = format!("file://{}", demo.display());
+    fs::write(&fixture.index, format!("[packages.demo]\nrepo={repo:?}\n")).unwrap();
+    fixture.manifest("[dependencies]\ndemo='^1'\n");
+    fixture.success(&["install"]);
+
+    let original = fixture.lock();
+    assert_eq!(original.get("demo").unwrap().resolved, repo);
+    fs::rename(&demo, demo.with_extension("offline")).unwrap();
+    fs::write(&fixture.index, "[packages]").unwrap();
+    fixture.success(&["install"]);
+    assert_eq!(fixture.lock(), original);
+}
+
+#[test]
+fn backtracks_to_a_second_tag_on_the_same_commit() {
+    let fixture = Fixture::new(&format!(
+        "{INDEX}[packages.bridge]\nrepo='fixtures/bridge'\n"
+    ));
+    let demo = fixture.repo("demo");
+    fs::write(demo.join("header.h"), "").unwrap();
+    let commit = fixture.commit(&demo);
+    fixture.git(&demo, &["tag", "v1.0.0"]);
+    fixture.manifest("[dependencies]\ndemo='*'\n");
+    fixture.success(&["install"]);
+
+    fixture.git(&demo, &["tag", "v2.0.0"]);
+    let bridge = fixture.repo("bridge");
+    fs::write(
+        bridge.join("hut.toml"),
+        "[package]\nname='bridge'\nversion='1.0.0'\n[dependencies]\ndemo='^2'\n",
+    )
+    .unwrap();
+    fixture.commit(&bridge);
+    fixture.git(&bridge, &["tag", "v1.0.0"]);
+    fixture.success(&["add", "bridge"]);
+    let lock = fixture.lock();
+    let pin = lock.get("demo").unwrap();
+    assert_eq!(pin.version, "v2.0.0");
+    assert_eq!(pin.source, commit);
+}
+
+#[test]
+fn skips_a_cyclic_release_for_install_outdated_and_update() {
+    let fixture = Fixture::new(&format!(
+        "{INDEX}[packages.bridge]\nrepo='fixtures/bridge'\n"
+    ));
+    let demo = fixture.repo("demo");
+    fs::write(demo.join("header.h"), "").unwrap();
+    fixture.commit(&demo);
+    fixture.git(&demo, &["tag", "v1.0.0"]);
+    fixture.manifest("[dependencies]\ndemo='*'\n");
+    fixture.success(&["install"]);
+    let original = fixture.lock();
+
+    let bridge = fixture.repo("bridge");
+    fs::write(
+        bridge.join("hut.toml"),
+        "[package]\nname='bridge'\nversion='1.0.0'\n[dependencies]\ndemo='*'\n",
+    )
+    .unwrap();
+    fixture.commit(&bridge);
+    fixture.git(&bridge, &["tag", "v1.0.0"]);
+    fs::write(
+        demo.join("hut.toml"),
+        "[package]\nname='demo'\nversion='2.0.0'\n[dependencies]\nbridge='^1'\n",
+    )
+    .unwrap();
+    fixture.commit(&demo);
+    fixture.git(&demo, &["tag", "v2.0.0"]);
+    assert!(!fixture.success(&["outdated"]).contains("v2.0.0"));
+    assert!(fixture.success(&["update", "demo"]).contains("unchanged"));
+    assert_eq!(fixture.lock(), original);
+
+    fs::remove_file(fixture.project.join("hut.lock")).unwrap();
+    fixture.success(&["install"]);
+    assert_eq!(fixture.lock(), original);
+    fixture.manifest("[dependencies]\ndemo='^2'\n");
+    fixture.failure(&["install"], "Dependency cycle");
+}
+
+#[test]
+fn removing_an_unrelated_package_keeps_pins_behind_a_local_link() {
+    let fixture = Fixture::new(&format!("{INDEX}[packages.extra]\nrepo='fixtures/extra'\n"));
+    for name in ["demo", "extra"] {
+        let repo = fixture.repo(name);
+        fs::write(repo.join("header.h"), "").unwrap();
+        fixture.commit(&repo);
+        fixture.git(&repo, &["tag", "v1.0.0"]);
+    }
+    let linked = fixture.root.path().join("local");
+    fs::create_dir(&linked).unwrap();
+    fs::write(
+        linked.join("hut.toml"),
+        "[package]\nname='local'\nversion='1.0.0'\n[build-dependencies]\ndemo='*'\n",
+    )
+    .unwrap();
+    fixture.success(&["link", linked.to_str().unwrap()]);
+    fixture.manifest("");
+    fixture.success(&["add", "local", "extra"]);
+    let original = fixture.lock();
+    fixture.success(&["remove", "extra"]);
+    let lock = fixture.lock();
+    assert_eq!(lock.get("demo"), original.get("demo"));
+    assert!(lock.get("extra").is_none());
+}
+
+#[test]
+fn namespaced_archives_link_both_packages_with_their_manifest_standards() {
+    let fixture = Fixture::new(
+        "[packages.'first/core']\nrepo='fixtures/first'\n[packages.'second/core']\nrepo='fixtures/second'\n",
+    );
+    for (name, filename, standard, source) in [
+        (
+            "first",
+            "core.c",
+            "c-standard='99'",
+            "#if __STDC_VERSION__ != 199901L\n#error expected C99\n#endif\nint first(void){return 7;}",
+        ),
+        (
+            "second",
+            "core.cpp",
+            "cpp-standard='20'",
+            "#if __cplusplus != 202002L\n#error expected C++20\n#endif\nextern \"C\" int second(void){return 7;}",
+        ),
+    ] {
+        let repo = fixture.repo(name);
+        fs::write(
+            repo.join("hut.toml"),
+            format!("[package]\nname='{name}/core'\nversion='1.0.0'\n[build]\nkind='staticlib'\nsources=['{filename}']\n{standard}\n"),
+        )
+        .unwrap();
+        fs::write(repo.join(filename), source).unwrap();
+        fixture.commit(&repo);
+        fixture.git(&repo, &["tag", "v1.0.0"]);
+    }
+    fixture.manifest("[dependencies]\n'first/core'='^1'\n'second/core'='^1'\n");
+    fs::write(
+        fixture.project.join("main.c"),
+        "int first(void); int second(void); int main(void){return first()!=second();}",
+    )
+    .unwrap();
+    fixture.success(&["run"]);
+    fixture.success(&["clean"]);
+    fixture.success(&["run"]);
+}
+
+#[test]
+fn publish_prints_a_copyable_index_entry_for_a_dotted_name() {
+    let fixture = Fixture::new("[packages]");
+    fs::write(
+        fixture.project.join("hut.toml"),
+        "[package]\nname='docopt.cpp'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    let output = fixture.success(&["publish"]);
+    let snippet = output
+        .lines()
+        .filter_map(|line| line.strip_prefix("     "))
+        .skip_while(|line| !line.starts_with('['))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let index: hut::index::PackagesIndex = toml::from_str(&snippet).unwrap();
+    assert_eq!(
+        index.find("docopt.cpp").unwrap().repo,
+        "yourgithub/docopt.cpp"
+    );
+}
+
+#[test]
+fn upgrade_preserves_dirty_files_when_already_current() {
+    let fixture = Fixture::new("[packages]");
+    let upstream = fixture.repo("hut");
+    let version = env!("CARGO_PKG_VERSION");
+    fs::write(
+        upstream.join("Cargo.toml"),
+        format!("[package]\nname='hut'\nversion='{version}'\n"),
+    )
+    .unwrap();
+    fs::write(upstream.join("tracked.txt"), "initial").unwrap();
+    fixture.commit(&upstream);
+    fixture.git(&upstream, &["branch", "-m", "main"]);
+    let checkout = fixture.root.path().join(".hut");
+    fixture.git(
+        fixture.root.path(),
+        &["clone", &format!("file://{}", upstream.display()), ".hut"],
+    );
+    fs::write(checkout.join("tracked.txt"), "local tracked edits").unwrap();
+    fs::write(checkout.join("untracked.txt"), "local untracked edits").unwrap();
+    assert!(
+        fixture
+            .success(&["upgrade"])
+            .contains("already the latest version")
+    );
+    assert_eq!(
+        fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
+        "local tracked edits"
+    );
+    assert_eq!(
+        fs::read_to_string(checkout.join("untracked.txt")).unwrap(),
+        "local untracked edits"
+    );
+    assert!(fixture.git(&checkout, &["stash", "list"]).is_empty());
+
+    fs::write(
+        upstream.join("Cargo.toml"),
+        "[package]\nname='hut'\nversion='999.0.0'\n",
+    )
+    .unwrap();
+    fixture.commit(&upstream);
+    fixture.failure(&["upgrade"], "build failed");
+    fixture.git(&checkout, &["stash", "apply"]);
+    assert_eq!(
+        fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
+        "local tracked edits"
+    );
+    assert_eq!(
+        fs::read_to_string(checkout.join("untracked.txt")).unwrap(),
+        "local untracked edits"
+    );
 }

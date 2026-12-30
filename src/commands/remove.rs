@@ -4,6 +4,7 @@ use colored::Colorize;
 
 use hut::config::HutConfig;
 use hut::error::HutResult;
+use hut::fetcher::linked_package_path;
 use hut::lockfile::Lockfile;
 
 pub fn cmd_remove(pkg: &str) -> HutResult<()> {
@@ -30,10 +31,21 @@ pub fn cmd_remove(pkg: &str) -> HutResult<()> {
         .cloned()
         .collect::<Vec<_>>();
     let mut retained = BTreeSet::new();
+    let cache = crate::commands::cache_dir();
     while let Some(name) = pending.pop() {
         if retained.insert(name.clone()) {
             if let Some(pin) = lockfile.get(&name) {
                 pending.extend(pin.dependencies.keys().cloned());
+            }
+            if let Some(path) = linked_package_path(&cache, &name)? {
+                let linked = HutConfig::load(&path.join("hut.toml"))?;
+                pending.extend(
+                    linked
+                        .dependencies
+                        .keys()
+                        .chain(linked.build_dependencies.keys())
+                        .cloned(),
+                );
             }
         }
     }

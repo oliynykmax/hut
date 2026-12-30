@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use colored::Colorize;
+use sha2::{Digest, Sha256};
 
 use crate::commands::cache_dir;
 use hut::config::HutConfig;
@@ -50,26 +51,42 @@ fn extract_patch(
     locked: &LockedPackage,
     lock_version: u32,
 ) -> HutResult<PathBuf> {
-    let path_for_revision = |commit: &str| package_cache_dir(&patches.join(commit), pkg);
+    let version = strip_tag_prefix(&locked.version);
+    let version_key = hex::encode(Sha256::digest(&version));
+    let path_for_revision =
+        |commit: &str| package_cache_dir(&patches.join(commit).join(&version_key), pkg);
+    let existing_patch = |commit: &str| -> HutResult<Option<PathBuf>> {
+        let target = path_for_revision(commit)?;
+        if target.is_dir() {
+            return Ok(Some(target));
+        }
+        let legacy = package_cache_dir(&patches.join(commit), pkg)?;
+        let matches_release = HutConfig::load(&legacy.join("hut.toml"))
+            .is_ok_and(|config| config.package.name == pkg && config.package.version == version);
+        Ok(matches_release.then_some(legacy))
+    };
     if lock_version >= 2
         && matches!(locked.source.len(), 40 | 64)
         && locked.source.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && let Some(target) = existing_patch(&locked.source)?
     {
-        let target = path_for_revision(&locked.source)?;
-        if target.is_dir() {
-            return Ok(target);
-        }
+        return Ok(target);
     }
 
     std::fs::create_dir_all(patches)?;
     let stage = tempfile::tempdir_in(patches)?;
     let commit = locked.copy_git_source(cache, lock_version, stage.path())?;
-    let target = path_for_revision(&commit)?;
-    if target.is_dir() {
+    if let Some(target) = existing_patch(&commit)? {
         return Ok(target);
     }
+    let target = path_for_revision(&commit)?;
     let manifest = stage.path().join("hut.toml");
-    if !manifest.is_file() {
+    if manifest.is_file() {
+        let mut config = HutConfig::load(&manifest)?;
+        config.package.name = pkg.to_owned();
+        config.package.version = version;
+        config.save(&manifest)?;
+    } else {
         write_patch_manifest(pkg, &locked.version, &manifest)?;
     }
     let parent = target.parent().expect("patch parent");

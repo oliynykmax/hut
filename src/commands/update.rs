@@ -11,7 +11,8 @@ use hut::resolver::resolve_and_lock_dependencies;
 pub fn cmd_update(pkg: Option<&str>) -> HutResult<()> {
     let (config, config_path) = HutConfig::find()?;
     let lock_path = config_path.with_file_name("hut.lock");
-    let mut lockfile = Lockfile::load(&lock_path)?;
+    let previous = Lockfile::load(&lock_path)?;
+    let mut lockfile = previous.clone();
     let cache = cache_dir();
     let names = config
         .dependencies
@@ -47,6 +48,30 @@ pub fn cmd_update(pkg: Option<&str>) -> HutResult<()> {
     println!("{} dependencies...", "Updating".bold().cyan());
     let (_, lockfile) = resolve_and_lock_dependencies(&config, &lockfile, &index, &cache)?;
     lockfile.save(&lock_path)?;
-    println!("{} dependencies updated.", "Updated".green().bold());
+    let changed = |name: &str| match (previous.get(name), lockfile.get(name)) {
+        (Some(old), Some(new)) => {
+            old.version != new.version || (previous.version >= 2 && old.source != new.source)
+        }
+        (None, None) => false,
+        _ => true,
+    };
+    if let Some(target) = pkg {
+        if changed(target) {
+            println!("{} {target}.", "Updated".green().bold());
+        } else {
+            println!("No resolvable update for {target}. The current version is unchanged.");
+        }
+    } else {
+        let count = lockfile
+            .packages
+            .keys()
+            .filter(|name| changed(name))
+            .count();
+        if count == 0 {
+            println!("No resolvable dependency updates. Current versions are unchanged.");
+        } else {
+            println!("{} {count} dependencies.", "Updated".green().bold());
+        }
+    }
     Ok(())
 }
