@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::config::HutConfig;
-use crate::package::ResolvedDependency;
+use crate::package::{BuildKind, ResolvedDependency};
 
 /// Collected compiler and linker flags ready to be passed to the toolchain.
 #[derive(Debug, Clone, Default)]
@@ -188,7 +188,7 @@ pub fn collect_flags(
     }
 
     // PIC
-    if build_cfg.pic {
+    if build_cfg.pic || build_cfg.kind == BuildKind::SharedLib {
         cflags.push("-fPIC".to_string());
     }
 
@@ -229,7 +229,7 @@ fn dedup_ordered<T: Eq + std::hash::Hash + Clone>(v: Vec<T>) -> Vec<T> {
 /// `None` if the extension is ambiguous (header files, no extension).
 fn is_cpp_source(path: &std::path::Path) -> Option<bool> {
     match path.extension().and_then(|e| e.to_str()) {
-        Some("cpp") | Some("cxx") | Some("cc") | Some("C") | Some("c++") => Some(true),
+        Some("cpp" | "cxx" | "cc" | "C" | "c++" | "c++m" | "cppm") => Some(true),
         Some("c") | Some("i") => Some(false),
         _ => None,
     }
