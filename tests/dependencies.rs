@@ -460,6 +460,12 @@ fn links_an_unindexed_library_with_live_headers_and_sources() {
     fixture.success(&["link", linked.to_str().unwrap()]);
     fixture.success(&["add", "local"]);
     fixture.success(&["install"]);
+    assert!(
+        fixture
+            .success(&["patch", "local"])
+            .contains(linked.to_str().unwrap())
+    );
+    assert!(fixture.lock().get("local").is_none());
     fixture.success(&["build"]);
     let app = fixture.project.join("target/debug/app");
     assert_eq!(Command::new(&app).status().unwrap().code(), Some(11));
@@ -481,6 +487,141 @@ fn links_an_unindexed_library_with_live_headers_and_sources() {
 
     fixture.success(&["unlink", "local"]);
     fixture.failure(&["install"], "local");
+}
+
+#[test]
+fn temporary_link_preserves_git_pins_and_their_transitive_versions() {
+    let fixture = Fixture::new(&format!(
+        "{INDEX}[packages.bridge]\nrepo = \"fixtures/bridge\"\n"
+    ));
+    let demo = fixture.repo("demo");
+    let bridge = fixture.repo("bridge");
+    fs::write(
+        demo.join("hut.toml"),
+        "[package]\nname = 'demo'\nversion = '1.0.0'\n[dependencies]\nbridge = '^1'\n",
+    )
+    .unwrap();
+    fs::write(demo.join("demo.h"), "#define DEMO 10\n").unwrap();
+    fixture.commit(&demo);
+    fixture.git(&demo, &["tag", "v1.0.0"]);
+    fs::write(bridge.join("bridge.h"), "#define BRIDGE 1\n").unwrap();
+    fixture.commit(&bridge);
+    fixture.git(&bridge, &["tag", "v1.0.0"]);
+
+    fixture.manifest("[dependencies]\ndemo = '^1'\n");
+    fs::create_dir(fixture.project.join("src")).unwrap();
+    fs::write(
+        fixture.project.join("src/main.c"),
+        "#include <demo.h>\n#include <bridge.h>\nint main(void) {return DEMO + BRIDGE;}\n",
+    )
+    .unwrap();
+    let lock_path = fixture.project.join("hut.lock");
+    let app = fixture.project.join("target/debug/app");
+    fixture.success(&["build"]);
+    assert_eq!(Command::new(&app).status().unwrap().code(), Some(11));
+    let original = fs::read_to_string(&lock_path).unwrap();
+
+    fs::write(demo.join("demo.h"), "#define DEMO 20\n").unwrap();
+    fixture.commit(&demo);
+    fixture.git(&demo, &["tag", "v1.1.0"]);
+    fs::write(bridge.join("bridge.h"), "#define BRIDGE 2\n").unwrap();
+    fixture.commit(&bridge);
+    fixture.git(&bridge, &["tag", "v1.1.0"]);
+    fs::write(bridge.join("bridge.h"), "#define BRIDGE 3\n").unwrap();
+    fixture.commit(&bridge);
+    fixture.git(&bridge, &["tag", "v2.0.0"]);
+
+    let linked = fixture.root.path().join("local");
+    fs::create_dir(&linked).unwrap();
+    fs::write(
+        linked.join("hut.toml"),
+        "[package]\nname = 'demo'\nversion = '1.0.0'\n[dependencies]\nbridge = '^2'\n",
+    )
+    .unwrap();
+    fs::write(linked.join("demo.h"), "#define DEMO 50\n").unwrap();
+    fixture.success(&["link", linked.to_str().unwrap()]);
+    fixture.success(&["install"]);
+    fixture.success(&["update", "demo"]);
+    fixture.success(&["update"]);
+    fixture.success(&["build"]);
+    assert_eq!(Command::new(&app).status().unwrap().code(), Some(53));
+    let during_link = fs::read_to_string(&lock_path).unwrap();
+
+    fixture.success(&["unlink", "demo"]);
+    fixture.success(&["build"]);
+    assert_eq!(Command::new(&app).status().unwrap().code(), Some(11));
+    assert_eq!(during_link, original, "the link must leave the pins intact");
+    assert_eq!(fs::read_to_string(lock_path).unwrap(), original);
+}
+
+#[test]
+fn only_the_root_resolves_its_test_dependencies() {
+    let fixture = Fixture::new(&format!(
+        "{INDEX}[packages.harness]\nrepo = \"fixtures/harness\"\n"
+    ));
+    let demo = fixture.repo("demo");
+    fs::write(
+        demo.join("hut.toml"),
+        "[package]\nname = 'demo'\nversion = '1.0.0'\n[dev-dependencies]\nprivate_test_runner = '*'\n",
+    )
+    .unwrap();
+    fs::write(demo.join("demo.h"), "#define DEMO 10\n").unwrap();
+    fixture.commit(&demo);
+
+    let harness = fixture.repo("harness");
+    fs::write(harness.join("harness.h"), "#define EXPECTED_DEMO 10\n").unwrap();
+    fixture.commit(&harness);
+    fixture.manifest("[dependencies]\ndemo = '*'\n[test-dependencies]\nharness = '*'\n");
+    fs::create_dir(fixture.project.join("tests")).unwrap();
+    fs::write(
+        fixture.project.join("tests/check.c"),
+        "#include <demo.h>\n#include <harness.h>\nint main(void) {return DEMO != EXPECTED_DEMO;}\n",
+    )
+    .unwrap();
+
+    assert!(fixture.success(&["test"]).contains("PASS tests/check.c"));
+    let lock = fixture.lock();
+    assert!(lock.get("harness").is_some());
+    assert!(lock.get("demo").unwrap().dependencies.is_empty());
+
+    fixture.success(&["link", demo.to_str().unwrap()]);
+    assert!(fixture.success(&["test"]).contains("PASS tests/check.c"));
+}
+
+#[test]
+fn patch_uses_the_current_git_revision_without_overwriting_edits() {
+    let fixture = Fixture::new(INDEX);
+    let demo = fixture.repo("demo");
+    fs::write(demo.join("value.h"), "#define VALUE 11\n").unwrap();
+    fixture.commit(&demo);
+    fixture.git(&demo, &["tag", "v1.0.0"]);
+    fixture.manifest("[dependencies]\ndemo = '^1'\n");
+    fixture.success(&["install"]);
+
+    let patch_path = || {
+        let output = fixture.success(&["patch", "demo"]);
+        let path = output.lines().find(|line| line.starts_with("  ")).unwrap();
+        PathBuf::from(path.trim())
+    };
+    let original = patch_path();
+    let header = original.join("value.h");
+    assert_eq!(fs::read_to_string(&header).unwrap(), "#define VALUE 11\n");
+    fs::write(&header, "#define VALUE 99\n").unwrap();
+    assert_eq!(patch_path(), original);
+    assert_eq!(fs::read_to_string(&header).unwrap(), "#define VALUE 99\n");
+
+    fs::write(demo.join("value.h"), "#define VALUE 22\n").unwrap();
+    fixture.commit(&demo);
+    fixture.git(&demo, &["tag", "-f", "v1.0.0"]);
+    fixture.success(&["update", "demo"]);
+
+    let updated = patch_path();
+    assert_ne!(updated, original);
+    assert_eq!(
+        fs::read_to_string(updated.join("value.h")).unwrap(),
+        "#define VALUE 22\n"
+    );
+    assert_eq!(fs::read_to_string(header).unwrap(), "#define VALUE 99\n");
 }
 
 #[test]

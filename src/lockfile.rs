@@ -34,6 +34,18 @@ impl LockedPackage {
     pub fn is_link(&self) -> bool {
         self.source == "link"
     }
+
+    pub fn copy_git_source(
+        &self,
+        cache: &Path,
+        lock_version: u32,
+        dest: &Path,
+    ) -> HutResult<String> {
+        let (revision, source, _) =
+            crate::fetcher::fetch_locked_revision(cache, self, lock_version)?;
+        crate::fetcher::copy_source(&source, dest)?;
+        Ok(revision.commit)
+    }
 }
 
 impl Lockfile {
@@ -82,6 +94,24 @@ impl Lockfile {
 
     pub fn remove(&mut self, name: &str) {
         self.packages.remove(name);
+    }
+
+    pub fn git_pins_reachable_from<'a>(
+        &'a self,
+        roots: impl IntoIterator<Item = &'a str>,
+    ) -> BTreeMap<String, LockedPackage> {
+        let mut pending = roots.into_iter().collect::<Vec<_>>();
+        let mut pins = BTreeMap::new();
+        while let Some(name) = pending.pop() {
+            if pins.contains_key(name) {
+                continue;
+            }
+            if let Some(pin) = self.get(name).filter(|pin| !pin.is_link()) {
+                pending.extend(pin.dependencies.keys().map(String::as_str));
+                pins.insert(name.to_owned(), pin.clone());
+            }
+        }
+        pins
     }
 }
 

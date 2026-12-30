@@ -45,10 +45,13 @@ pub fn resolve_and_lock_dependencies(
     let mut selected = BTreeMap::new();
     resolver.select(requirements, &mut selected)?;
 
-    let mut lock = Lockfile {
-        version: CURRENT_LOCK_VERSION,
-        packages: BTreeMap::new(),
-    };
+    let linked = selected
+        .values()
+        .filter(|selection| selection.pin.is_link())
+        .map(|selection| selection.pin.name.as_str());
+    let preserved = lockfile.git_pins_reachable_from(linked);
+
+    let mut lock = Lockfile::new();
     let mut includes = BTreeMap::new();
     let mut dependencies = Vec::new();
     while !selected.is_empty() {
@@ -69,10 +72,22 @@ pub fn resolve_and_lock_dependencies(
                 ))
             })?;
         let selection = selected.remove(&next).unwrap();
-        lock.insert(selection.pin.clone());
+        if !selection.pin.is_link() {
+            lock.insert(selection.pin.clone());
+        }
         let built = selection.build(cache_dir, &config.build.compiler, &includes)?;
         includes.insert(next, built.include_paths.clone());
         dependencies.push(built);
+    }
+    // Keep the Git graph available after unlink, even if the local graph needs other versions.
+    for mut pin in preserved.into_values() {
+        if lockfile.version < CURRENT_LOCK_VERSION {
+            let (revision, _, integrity) =
+                fetcher::fetch_locked_revision(cache_dir, &pin, lockfile.version)?;
+            pin.source = revision.commit;
+            pin.integrity = integrity;
+        }
+        lock.insert(pin);
     }
     // Static linkers search an archive for symbols referenced by earlier inputs.
     dependencies.reverse();
@@ -256,8 +271,7 @@ impl Resolver<'_> {
             package
                 .dependencies
                 .iter()
-                .chain(&package.build_dependencies)
-                .chain(&package.test_dependencies),
+                .chain(&package.build_dependencies),
         )?;
         selected.insert(name.clone(), selection);
         let result = self.select(requirements, selected);
@@ -293,7 +307,6 @@ impl Selection {
             .dependencies
             .iter()
             .chain(&package.build_dependencies)
-            .chain(&package.test_dependencies)
             .map(|(name, requirement)| (name.clone(), requirement.clone()))
             .collect();
         Self {
