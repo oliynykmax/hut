@@ -296,6 +296,12 @@ fn links_an_unindexed_library_with_live_headers_and_sources() {
     assert_eq!(Command::new(&app).status().unwrap().code(), Some(22));
     assert_eq!(fs::read_dir(&linked).unwrap().count(), 3);
 
+    let manifest = linked.join("hut.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, text.replace("library/*.c", "library")).unwrap();
+    fixture.success(&["build"]);
+    assert_eq!(Command::new(&app).status().unwrap().code(), Some(22));
+
     fixture.success(&["unlink", "local"]);
     fixture.failure(&["install"], "local");
 }
@@ -396,4 +402,36 @@ fn custom_index_recipe_receives_both_selected_drivers() {
         .output()
         .unwrap();
     assert!(result.status.success(), "{}", stderr(&result));
+}
+
+#[test]
+fn legacy_lock_upgrades_the_saved_tag_even_when_a_newer_release_exists() {
+    let fixture = Fixture::new(INDEX);
+    let demo = fixture.repo("demo");
+    fs::write(demo.join("value.h"), "#define VALUE 11").unwrap();
+    let original = fixture.commit(&demo);
+    fixture.git(&demo, &["tag", "v1.0.0"]);
+    fs::write(demo.join("value.h"), "#define VALUE 22").unwrap();
+    fixture.commit(&demo);
+    fixture.git(&demo, &["tag", "v1.1.0"]);
+    fixture.manifest("[dependencies]\ndemo='^1'\n");
+    fs::write(
+        fixture.project.join("hut.lock"),
+        r#"
+version = 1
+[packages.demo]
+name = "demo"
+version = "v1.0.0"
+source = "https://github.com/fixtures/demo.git"
+resolved = "https://github.com/fixtures/demo.git"
+integrity = ""
+"#,
+    )
+    .unwrap();
+    fixture.success(&["install"]);
+    let lock = fixture.lock();
+    assert_eq!(lock.version, 2);
+    let pin = lock.get("demo").unwrap();
+    assert_eq!(pin.source, original);
+    assert_eq!(pin.integrity.len(), 64);
 }

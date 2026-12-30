@@ -305,6 +305,17 @@ fn named_compiler_overrides_environment_but_auto_uses_cxx() {
         .env("CXX", "/bin/false"));
     assert_eq!(project.exit_code("./target/debug/app"), 7);
 
+    let error = failure(
+        project
+            .hut()
+            .args(["--compiler", "auto"])
+            .env("CXX", "/bin/false")
+            .output()
+            .unwrap(),
+    );
+    assert!(error.contains("Compilation"), "{error}");
+    project.configure("app", "", "compiler = 'unknown'");
+    assert!(failure(project.hut().output().unwrap()).contains("Unsupported compiler"));
     project.configure("app", "", "compiler = 'auto'");
     let error = failure(project.hut().env("CXX", "/bin/false").output().unwrap());
     assert!(error.contains("Compilation"), "{error}");
