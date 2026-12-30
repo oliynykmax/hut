@@ -24,6 +24,7 @@ pub mod http;
 pub mod include;
 pub mod jit;
 pub mod resolver;
+pub mod targets;
 
 pub use config::HutConfig;
 pub use error::{HutError, HutResult};

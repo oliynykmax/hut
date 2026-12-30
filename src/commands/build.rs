@@ -1,105 +1,95 @@
-// ── cmd_build ──────────────────────────────────────────────────────────────
-
+use std::io::{BufRead, IsTerminal, Write};
 
 use colored::Colorize;
 
+use hut::builder::{NAMED_COMPILERS, build_project};
 use hut::config::HutConfig;
 use hut::error::{HutError, HutResult};
 use hut::lockfile::Lockfile;
+use hut::package::ResolvedDependency;
+use hut::targets::project_targets;
 
-use crate::commands::{
-    available_compilers, cache_dir,
-    lockfile_path,
-};
+use crate::commands::{available_compilers, cache_dir, lockfile_path};
 
 pub fn cmd_build(release: bool, compiler_override: Option<&str>) -> HutResult<()> {
     let (mut config, config_path) = HutConfig::find()?;
-
-    // ── Compiler selection ───────────────────────────────────────────────
     if let Some(compiler) = compiler_override {
-        if compiler == "auto" {
-            let available = available_compilers();
-            if available.is_empty() {
-                return Err(HutError::NoCompiler);
+        config.build.compiler = match compiler {
+            "auto" => select_automatic_compiler(),
+            named if NAMED_COMPILERS.contains(&named) => named.to_owned(),
+            _ => {
+                return Err(HutError::Config(format!(
+                    "Unsupported compiler '{compiler}'. Use auto, {}.",
+                    NAMED_COMPILERS.join(", ")
+                )));
             }
-
-            if available.len() == 1 {
-                config.build.compiler = available[0].clone();
-                println!(
-                    "{} Using compiler: {}",
-                    "info:".cyan().bold(),
-                    available[0].bold()
-                );
-            } else {
-                // Interactive prompt – only if TTY
-                let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
-                if is_tty {
-                    println!(
-                        "{} Available compilers:",
-                        "Select compiler:".bold().yellow()
-                    );
-                    for (i, cc) in available.iter().enumerate() {
-                        println!("  {}) {}", i + 1, cc.bold());
-                    }
-                    print!("  choice [1-{}]: ", available.len());
-
-                    use std::io::{BufRead, Write};
-                    let _ = std::io::stdout().flush();
-                    let stdin = std::io::stdin();
-                    let mut line = String::new();
-                    if stdin.lock().read_line(&mut line).is_ok() {
-                        let trimmed = line.trim();
-                        if let Ok(idx) = trimmed.parse::<usize>()
-                            && idx >= 1
-                            && idx <= available.len()
-                        {
-                            let chosen = &available[idx - 1];
-                            config.build.compiler = chosen.clone();
-                            println!(
-                                "{} Selected {} → saved to hut.toml",
-                                "✓".green().bold(),
-                                chosen.bold()
-                            );
-                        }
-                    }
-                } else {
-                    // Non-TTY: pick the first available
-                    config.build.compiler = available[0].clone();
-                    println!(
-                        "{} Non-interactive: using {}",
-                        "info:".cyan().bold(),
-                        available[0].bold()
-                    );
-                }
-            }
-
-            config.save(&config_path)?;
-        } else {
-            config.build.compiler = compiler.to_string();
-            println!(
-                "{} Compiler set to: {}",
-                "info:".cyan().bold(),
-                compiler.bold()
-            );
-            config.save(&config_path)?;
-        }
+        };
     }
 
-    // ── Resolve dependencies before building ─────────────────────────────
-    let lock_path = lockfile_path();
-    let lockfile = Lockfile::load(&lock_path)?;
-    let resolved = if config.dependencies.is_empty()
+    build_targets(&config, release)?;
+
+    if compiler_override.is_some() {
+        config.save(&config_path)?;
+        println!(
+            "{} Saved compiler preference '{}' to hut.toml",
+            "✓".green().bold(),
+            config.build.compiler.bold()
+        );
+    }
+
+    Ok(())
+}
+
+fn select_automatic_compiler() -> String {
+    let available = available_compilers();
+    if available.len() <= 1 || !std::io::stdin().is_terminal() {
+        return available
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "auto".into());
+    }
+
+    println!(
+        "{} Available compilers:",
+        "Select compiler:".bold().yellow()
+    );
+    for (index, compiler) in available.iter().enumerate() {
+        println!("  {}) {}", index + 1, compiler.bold());
+    }
+    print!("  choice [1-{}]: ", available.len());
+    let _ = std::io::stdout().flush();
+
+    let mut line = String::new();
+    if std::io::stdin().lock().read_line(&mut line).is_ok()
+        && let Ok(choice) = line.trim().parse::<usize>()
+        && let Some(chosen) = choice.checked_sub(1).and_then(|index| available.get(index))
+    {
+        return chosen.clone();
+    }
+
+    "auto".to_owned()
+}
+
+pub(super) fn build_targets(config: &HutConfig, release: bool) -> HutResult<()> {
+    let targets = project_targets(config)?;
+    let resolved = resolve_project_dependencies(config)?;
+    for target in targets {
+        build_project(&target.config_for(config), &resolved, release)?;
+    }
+    Ok(())
+}
+
+pub(super) fn resolve_project_dependencies(
+    config: &HutConfig,
+) -> HutResult<Vec<ResolvedDependency>> {
+    let lockfile = Lockfile::load(&lockfile_path())?;
+    if config.dependencies.is_empty()
         && config.build_dependencies.is_empty()
         && config.test_dependencies.is_empty()
     {
-        vec![]
-    } else {
-        let index = hut::index::PackagesIndex::load_builtin()?;
-        hut::resolver::resolve_dependencies(&config, &lockfile, &index, &cache_dir())?
-    };
+        return Ok(Vec::new());
+    }
 
-    // ── Build the project ────────────────────────────────────────────────
-    hut::builder::build_project(&config, &resolved, release)?;
-
-    Ok(())
+    let index = hut::index::PackagesIndex::load_builtin()?;
+    hut::resolver::resolve_dependencies(config, &lockfile, &index, &cache_dir())
 }

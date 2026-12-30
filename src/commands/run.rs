@@ -4,14 +4,13 @@ use std::process::Command;
 
 use colored::Colorize;
 
+use hut::builder::build_project;
 use hut::config::HutConfig;
 use hut::error::{HutError, HutResult};
-use hut::lockfile::Lockfile;
+use hut::package::BuildKind;
+use hut::targets::project_targets;
 
-use crate::commands::{
-    cache_dir, find_project_root,
-    lockfile_path,
-};
+use super::build::resolve_project_dependencies;
 
 pub fn cmd_run(
     target: Option<String>,
@@ -19,12 +18,55 @@ pub fn cmd_run(
     release: bool,
     jit: bool,
 ) -> HutResult<()> {
-    let (config, _config_path) = HutConfig::find()?;
-    let project_root = find_project_root()?;
+    let (config, config_path) = HutConfig::find()?;
+    let project_root = config_path
+        .parent()
+        .expect("manifest has a parent directory");
+    let targets = project_targets(&config)?;
+    let executables: Vec<_> = targets
+        .iter()
+        .filter(|target| target.kind == BuildKind::Executable)
+        .collect();
+
+    let executable = if let Some(name) = target.as_deref() {
+        let executable = executables
+            .iter()
+            .copied()
+            .find(|target| target.name == name);
+        if executable.is_none()
+            && !jit
+            && let Some(script) = config.scripts.get(name)
+        {
+            return run_script(name, script, &args);
+        }
+        executable
+            .ok_or_else(|| HutError::Config(format!("Unknown executable target '{name}'.")))?
+    } else {
+        match executables.as_slice() {
+            [] => return Err(HutError::Config("No executable targets.".into())),
+            [only] => only,
+            _ => executables
+                .iter()
+                .copied()
+                .find(|target| target.name == config.package.name)
+                .ok_or_else(|| {
+                    let names = executables
+                        .iter()
+                        .map(|target| target.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    HutError::Config(format!(
+                        "Choose an executable with `hut run <target>`. Available targets: {names}."
+                    ))
+                })?,
+        }
+    };
+    let target_name = &executable.name;
+    let target_config = executable.config_for(&config);
 
     // ── JIT path (via libtcc, in-process) ────────────────────────────────
     if jit {
-        let sources = hut::builder::collect_sources(&config, &project_root)?;
+        let sources = hut::builder::collect_sources(&target_config, project_root)?;
 
         if sources.is_empty() {
             return Err(HutError::Other(
@@ -90,7 +132,7 @@ pub fn cmd_run(
         println!(
             "{} {} (JIT)",
             "   Running".bold().green(),
-            target.as_deref().unwrap_or(&config.package.name).bold(),
+            target_name.bold(),
         );
 
         let exit_code = tcc
@@ -110,59 +152,9 @@ pub fn cmd_run(
         return Ok(());
     }
 
-    // ── Normal build + run path ──────────────────────────────────────────
-    // Build first
-    let lock_path = lockfile_path();
-    let lockfile = Lockfile::load(&lock_path)?;
-    let resolved = if config.dependencies.is_empty()
-        && config.build_dependencies.is_empty()
-        && config.test_dependencies.is_empty()
-    {
-        vec![]
-    } else {
-        let index = hut::index::PackagesIndex::load_builtin()?;
-        hut::resolver::resolve_dependencies(&config, &lockfile, &index, &cache_dir())?
-    };
-
-    hut::builder::build_project(&config, &resolved, release)?;
-
-    // Determine the binary to run
-    let profile = if release { "release" } else { "debug" };
-    let target_name = target.as_deref().unwrap_or(&config.package.name);
-    let binary = project_root.join("target").join(profile).join(target_name);
-
-    if !binary.exists() {
-        // Maybe it's a script?
-        if let Some(script) = config.scripts.get(target_name) {
-            println!(
-                "{} {}",
-                "Running script:".bold().dimmed(),
-                target_name.bold()
-            );
-            let shell = if cfg!(windows) { "cmd" } else { "sh" };
-            let shell_arg = if cfg!(windows) { "/C" } else { "-c" };
-
-            let status = Command::new(shell)
-                .arg(shell_arg)
-                .arg(script)
-                .args(&args)
-                .status()
-                .map_err(|e| HutError::Other(format!("Failed to run script: {e}")))?;
-
-            if !status.success() {
-                return Err(HutError::Other(format!(
-                    "Script exited with code {}",
-                    status.code().unwrap_or(-1)
-                )));
-            }
-            return Ok(());
-        }
-
-        return Err(HutError::Build(format!(
-            "Binary not found at {}. Did the build succeed?",
-            binary.display()
-        )));
-    }
+    let resolved = resolve_project_dependencies(&config)?;
+    build_project(&target_config, &resolved, release)?;
+    let binary = executable.artifact_path(project_root, release);
 
     println!(
         "{} {} {}",
@@ -177,11 +169,32 @@ pub fn cmd_run(
         .map_err(|e| HutError::Other(format!("Failed to run {}: {}", binary.display(), e)))?;
 
     if !status.success() {
-        let code = status.code().unwrap_or(-1);
-        if code != 0 {
-            return Err(HutError::Other(format!("Process exited with code {code}")));
-        }
+        return Err(HutError::Other(format!("Process exited with {status}")));
     }
 
+    Ok(())
+}
+
+fn run_script(name: &str, script: &str, args: &[String]) -> HutResult<()> {
+    println!("{} {}", "Running script:".bold().dimmed(), name.bold());
+    let mut command = if cfg!(windows) {
+        let mut command = Command::new("cmd");
+        command.arg("/C").arg(script);
+        command
+    } else {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(script).arg(name);
+        command
+    };
+
+    let status = command
+        .args(args)
+        .status()
+        .map_err(|error| HutError::Other(format!("Failed to run script '{name}': {error}")))?;
+    if !status.success() {
+        return Err(HutError::Other(format!(
+            "Script '{name}' failed with {status}"
+        )));
+    }
     Ok(())
 }
