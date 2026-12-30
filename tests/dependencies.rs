@@ -138,6 +138,147 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+fn linked_library(name: &str, file: &str, source: &str, main: &str) -> (Fixture, PathBuf) {
+    let fixture = Fixture::new("[packages]");
+    let linked = fixture.root.path().join(name);
+    fs::create_dir_all(linked.join("src")).unwrap();
+    fs::write(
+        linked.join("hut.toml"),
+        format!("[package]\nname='{name}'\nversion='1.2.3'\n[build]\nkind='staticlib'\n"),
+    )
+    .unwrap();
+    fs::write(linked.join("src").join(file), source).unwrap();
+    fixture.manifest(&format!("[dependencies]\n{name}='*'\n"));
+    fs::write(fixture.project.join("main.c"), main).unwrap();
+    fixture.success(&["link", linked.to_str().unwrap()]);
+    (fixture, linked)
+}
+
+#[test]
+fn dependency_cpp_runtime_is_linked_for_c_clients_even_on_cache_hits() {
+    let (fixture, _) = linked_library(
+        "cppimpl",
+        "impl.cpp",
+        "#include <iostream>\nextern \"C\" void show(){std::cout << \"cpp-runtime\" << std::endl;}\n",
+        "void show(void); int main(void){show();return 0;}",
+    );
+    for _ in 0..2 {
+        assert!(fixture.success(&["run"]).contains("cpp-runtime"));
+        fixture.success(&["clean"]);
+    }
+}
+
+#[test]
+fn dependency_cache_tracks_compiler_include_environment() {
+    let (fixture, _) = linked_library(
+        "envlib",
+        "lib.c",
+        "#include <envheader.h>\nint value(void){return VALUE;}",
+        "#include <stdio.h>\nint value(void); int main(void){printf(\"result=%d\\n\",value());}",
+    );
+    for value in [7, 8, 7] {
+        let dir = fixture.root.path().join(value.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("envheader.h"), format!("#define VALUE {value}\n")).unwrap();
+        let output = fixture
+            .command(&["run"])
+            .env("CPATH", &dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(&format!("result={value}")), "{stdout}");
+    }
+}
+
+#[test]
+fn package_listing_shows_cached_tags_and_local_versions() {
+    let fixture = Fixture::new(INDEX);
+    let demo = fixture.repo("demo");
+    fixture.manifest("[dependencies]\ndemo='^1'\n");
+    for tag in ["v1.0.0", "v1.1.0"] {
+        fs::write(demo.join("value.h"), tag).unwrap();
+        fixture.commit(&demo);
+        fixture.git(&demo, &["tag", tag]);
+        fixture.success(&["update"]);
+    }
+    let linked = fixture.root.path().join("local");
+    fs::create_dir(&linked).unwrap();
+    fs::write(
+        linked.join("hut.toml"),
+        "[package]\nname='local'\nversion='2.3.4'\n",
+    )
+    .unwrap();
+    fixture.success(&["link", linked.to_str().unwrap()]);
+    let listing = fixture.success(&["pm", "ls"]);
+    assert!(
+        listing.lines().any(|line| line.contains("demo")
+            && line.contains("v1.0.0")
+            && line.contains("v1.1.0")),
+        "{listing}"
+    );
+    assert!(
+        listing.lines().any(|line| line.contains("local")
+            && line.contains("2.3.4")
+            && line.contains("linked")),
+        "{listing}"
+    );
+    assert!(
+        !listing.contains("(git)") && !listing.contains("builds"),
+        "{listing}"
+    );
+}
+
+#[test]
+fn dev_rebuilds_after_external_linked_source_changes() {
+    use std::time::{Duration, Instant};
+    struct Watcher(std::process::Child);
+    impl Drop for Watcher {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let (fixture, lib) = linked_library(
+        "sibling",
+        "lib.c",
+        "int value(void){return 11;}",
+        "int value(void); int main(void){return value();}",
+    );
+    fixture.success(&["build"]);
+    let binary = fixture.project.join("target/debug/app");
+    assert_eq!(Command::new(&binary).status().unwrap().code(), Some(11));
+    let log = fixture.root.path().join("dev.log");
+    let mut child = Watcher(
+        fixture
+            .command(&["dev"])
+            .stdout(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let timeout = Instant::now() + Duration::from_secs(10);
+    let mut edited = false;
+    while Instant::now() < timeout {
+        assert!(child.0.try_wait().unwrap().is_none());
+        if !edited
+            && fs::read_to_string(&log)
+                .unwrap()
+                .contains("Watching for changes")
+        {
+            fs::write(lib.join("src/lib.c"), "int value(void){return 22;}").unwrap();
+            edited = true;
+        }
+        if edited && Command::new(&binary).status().unwrap().code() == Some(22) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!(
+        "watch did not rebuild: {}",
+        fs::read_to_string(&log).unwrap()
+    );
+}
+
 const INDEX: &str = "[packages.demo]\nrepo = \"fixtures/demo\"\n";
 
 #[test]
