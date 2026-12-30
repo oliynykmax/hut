@@ -1,88 +1,68 @@
-// ── cmd_dev ──────────────────────────────────────────────────────────────
-
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use colored::Colorize;
+use walkdir::WalkDir;
 
+use hut::builder::is_source_file;
 use hut::config::HutConfig;
 use hut::error::HutResult;
-use hut::lockfile::Lockfile;
 
-use crate::commands::{
-    cache_dir, find_project_root,
-    lockfile_path,
-};
+use super::build::build_targets;
+use super::find_project_root;
 
 pub fn cmd_dev() -> HutResult<()> {
-    let (config, _config_path) = HutConfig::find()?;
+    let root = find_project_root()?;
+    let manifest = root.join("hut.toml");
+    let mut files = watched_files(&root);
 
     println!("{}", "Dev mode (watch + rebuild)".bold().underline());
-    println!();
-    println!("  Watching for file changes...");
-
-    // Build once
-    let lock_path = lockfile_path();
-    let lockfile = Lockfile::load(&lock_path)?;
-
-    // Only resolve deps if there are any
-    let resolved = if config.dependencies.is_empty()
-        && config.build_dependencies.is_empty()
-        && config.test_dependencies.is_empty()
-    {
-        vec![]
-    } else {
-        let index = hut::index::PackagesIndex::load_builtin()?;
-        hut::resolver::resolve_dependencies(&config, &lockfile, &index, &cache_dir())?
-    };
-
-    hut::builder::build_project(&config, &resolved, false)?;
-
-    println!();
-    println!(
-        "{} Watching for changes (press Ctrl+C to stop)...",
-        "👀".bold()
-    );
-
-    // Simple polling watch loop
-    use std::time::{Duration, SystemTime};
-    let project_root = find_project_root()?;
-    let mut last_build = SystemTime::now();
+    rebuild(&manifest);
+    println!("Watching for changes (press Ctrl+C to stop)...");
 
     loop {
         std::thread::sleep(Duration::from_secs(1));
-
-        let mut files_changed = false;
-        let walker = walkdir::WalkDir::new(&project_root)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                let path = e.path();
-                let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-                matches!(ext, "c" | "cpp" | "cc" | "cxx" | "h" | "hpp" | "hxx")
-            });
-
-        for entry in walker {
-            if let Ok(meta) = entry.metadata()
-                && let Ok(mod_time) = meta.modified()
-                && mod_time > last_build
-            {
-                files_changed = true;
-                break;
-            }
+        let current = watched_files(&root);
+        if current == files {
+            continue;
         }
 
-        if files_changed {
-            println!();
-            println!("{} File changed, rebuilding...", "⚡".yellow().bold());
-            last_build = SystemTime::now();
-
-            match hut::builder::build_project(&config, &resolved, false) {
-                Ok(()) => {
-                    println!("{} Build succeeded.", "✓".green().bold());
-                }
-                Err(e) => {
-                    eprintln!("{} Build failed: {}", "✗".red().bold(), e);
-                }
-            }
-        }
+        files = current;
+        println!();
+        println!("{}", "Files changed, rebuilding...".yellow().bold());
+        rebuild(&manifest);
     }
+}
+
+fn rebuild(manifest: &Path) {
+    match HutConfig::load(manifest).and_then(|config| build_targets(&config, false)) {
+        Ok(()) => println!("{} Build succeeded.", "✓".green().bold()),
+        Err(error) => eprintln!("{} Build failed: {error}", "✗".red().bold()),
+    }
+}
+
+fn watched_files(root: &Path) -> BTreeMap<PathBuf, SystemTime> {
+    WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.file_name() != ".git" && !(entry.depth() == 1 && entry.file_name() == "target")
+        })
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_file())
+        .filter(|entry| {
+            let path = entry.path();
+            entry.file_name() == "hut.toml"
+                || entry.file_name() == "hut.lock"
+                || is_source_file(path)
+                || matches!(
+                    path.extension().and_then(|ext| ext.to_str()),
+                    Some("h" | "hpp" | "hxx" | "hh" | "inc" | "inl" | "ipp" | "tpp")
+                )
+        })
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((entry.into_path(), modified))
+        })
+        .collect()
 }

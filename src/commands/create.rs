@@ -1,21 +1,20 @@
 // ── cmd_create ──────────────────────────────────────────────────────────────
 
-
 use colored::Colorize;
 
 use hut::config::HutConfig;
 use hut::error::HutResult;
+use hut::package::BuildKind;
 
-use crate::commands::{
-    APP_MAIN_C, LIB_HEADER, LIB_SOURCE, RAYLIB_GAME_C,
-};
+use crate::commands::{APP_MAIN_C, LIB_HEADER, LIB_SOURCE, RAYLIB_GAME_C};
 
 pub fn cmd_create(template: &str) -> HutResult<()> {
     let cwd = std::env::current_dir()?;
 
     match template {
         "lib" => {
-            let config = HutConfig::default_template("mylib");
+            let mut config = HutConfig::default_template("mylib");
+            config.build.kind = BuildKind::StaticLib;
             let config_path = cwd.join("hut.toml");
             if config_path.exists() {
                 eprintln!("{} hut.toml already exists", "warning:".yellow().bold());
