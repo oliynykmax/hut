@@ -375,7 +375,7 @@ struct Object<'a> {
 }
 
 impl Object<'_> {
-    fn compile(&self, project_root: &Path) -> HutResult<()> {
+    fn compile(&self, project_root: &Path, executable: Option<&Path>) -> HutResult<()> {
         let stamp = self.path.with_extension("compile");
         let depfile = self.path.with_extension("d");
         cache::remove(&stamp)?;
@@ -392,14 +392,30 @@ impl Object<'_> {
             relative.display().to_string().dimmed()
         );
         let mut cmd = driver_command(self.driver);
-        cmd.arg("-c");
+        if let Some(executable) = executable {
+            println!(
+                "{:>11} {}",
+                "Linking",
+                executable
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .dimmed()
+            );
+        } else {
+            cmd.arg("-c");
+        }
         add_source_arg(&mut cmd, self.source);
-        cmd.arg("-o").arg(&self.path);
+        cmd.arg("-o").arg(executable.unwrap_or(&self.path));
         push_flags(&mut cmd, &self.flags, &self.path.with_extension("rsp"))?;
         cmd.args(["-MD", "-MF"]).arg(&depfile);
         let started = SystemTime::now();
         let failure = format!("Compilation of {} failed", self.source.display());
-        run_tool(&mut cmd, &failure, false)?;
+        run_tool(
+            &mut cmd,
+            &failure,
+            executable.is_some() && is_ftlc_driver(self.driver),
+        )?;
 
         if let Some(signature) = cache::object_signature(self, project_root, started) {
             let mut file = File::create(stamp)?;
@@ -474,6 +490,7 @@ fn build(
     let cc_state = cache::tool_state(&cc);
     let cxx_state = (cxx != cc).then(|| cache::tool_state(&cxx));
     let compile_env = compile_environment()?;
+    let mut input_cache = cache::InputCache::default();
     let objects: Vec<Object<'_>> = sources
         .iter()
         .map(|source| {
@@ -499,23 +516,8 @@ fn build(
         })
         .collect::<HutResult<_>>()?;
 
-    let stale: Vec<_> = objects
-        .iter()
-        .filter(|object| !cache::object_is_fresh(object, project_root))
-        .collect();
-    let cached = objects.len() - stale.len();
-    if cached > 0 {
-        println!(
-            "{} {cached} file(s) cached (unchanged)",
-            "   Cached".bold().dimmed()
-        );
-    }
-    stale
-        .par_iter()
-        .try_for_each(|object| object.compile(project_root))?;
-
-    let link_flags = if kind == BuildKind::StaticLib {
-        Vec::new()
+    let (link_flags, has_linker_flags) = if kind == BuildKind::StaticLib {
+        (Vec::new(), false)
     } else {
         let flags = flags::collect_flags(
             config,
@@ -526,14 +528,85 @@ fn build(
             release,
         );
         let (expanded_flags, _) = cache::expand_response_files(&flags.cflags, project_root);
-        hut_dependency_flags(flags.cflags, &expanded_flags)
+        let has_linker_flags = !flags.ldflags.is_empty();
+        let link_flags = hut_dependency_flags(flags.cflags, &expanded_flags)
             .into_iter()
             .chain(flags.ldflags)
-            .collect()
+            .collect();
+        (link_flags, has_linker_flags)
     };
     let (expanded_flags, response_files) = cache::expand_response_files(&link_flags, project_root);
     let link_flags = driver_link_flags(link_flags, &expanded_flags);
     let (libraries, linker_responses) = cache::library_inputs(&expanded_flags, project_root);
+    let link_env = cache::environment(&[
+        "LIBRARY_PATH",
+        "SDKROOT",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "GCC_EXEC_PREFIX",
+        "COMPILER_PATH",
+    ]);
+    let stamp = cache_dir.join("link");
+
+    let single_step = kind == BuildKind::Executable
+        && objects.len() == 1
+        && deps.is_empty()
+        && !has_linker_flags
+        && libraries.is_empty()
+        && link_driver == objects[0].driver
+        && expanded_flags.iter().all(|flag| {
+            !flag.starts_with("-l")
+                && !flag.starts_with("-L")
+                && !flag.starts_with("-gsplit-dwarf")
+                && !flag.starts_with("-save-temps")
+                && !flag.starts_with("-fprofile-")
+                && !matches!(
+                    flag.as_str(),
+                    "--coverage" | "-ftest-coverage" | "-fprofile-arcs"
+                )
+        });
+    if single_step {
+        let object = &objects[0];
+        let signature = cache::signature(("executable", object.signature, link_env))?;
+        if cache::artifact_is_fresh(object, output_path, project_root, &mut input_cache)
+            && cache::stamp_matches(
+                &stamp,
+                &cache::signature((signature, cache::file_state(output_path)))?,
+            )
+        {
+            println!(
+                "{} target(s) unchanged — nothing to do",
+                "   Skipped".bold().dimmed()
+            );
+            return Ok(());
+        }
+
+        cache::remove(&stamp)?;
+        let temp_dir = tempfile::tempdir_in(cache_dir)?;
+        let temp_output = temp_dir.path().join(output_path.file_name().unwrap());
+        object.compile(project_root, Some(&temp_output))?;
+        fs::rename(temp_output, output_path)?;
+        fs::write(
+            &stamp,
+            cache::signature((signature, cache::file_state(output_path)))?,
+        )?;
+        return Ok(());
+    }
+
+    let stale: Vec<_> = objects
+        .iter()
+        .filter(|object| !cache::object_is_fresh(object, project_root, &mut input_cache))
+        .collect();
+    let cached = objects.len() - stale.len();
+    if cached > 0 {
+        println!(
+            "{} {cached} file(s) cached (unchanged)",
+            "   Cached".bold().dimmed()
+        );
+    }
+    stale
+        .par_iter()
+        .try_for_each(|object| object.compile(project_root, None))?;
+
     let object_paths = objects
         .iter()
         .map(|object| &object.path)
@@ -544,13 +617,6 @@ fn build(
         .chain(libraries.iter())
         .map(|path| cache::file_state(path))
         .collect::<Vec<_>>();
-    let link_env = cache::environment(&[
-        "LIBRARY_PATH",
-        "SDKROOT",
-        "MACOSX_DEPLOYMENT_TARGET",
-        "GCC_EXEC_PREFIX",
-        "COMPILER_PATH",
-    ]);
     let signature = cache::signature((
         name,
         kind,
@@ -561,7 +627,6 @@ fn build(
         link_inputs,
         link_env,
     ))?;
-    let stamp = cache_dir.join("link");
     if stale.is_empty()
         && output_path.is_file()
         && cache::stamp_matches(

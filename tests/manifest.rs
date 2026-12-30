@@ -85,7 +85,7 @@ fn build_preserves_manifest_edits_made_while_compiling() {
     let wrapper = tools.join("gcc");
     fs::write(
         &wrapper,
-        "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = -c ]; then cp edited.toml hut.toml; break; fi\ndone\nexec \"$REAL_GCC\" \"$@\"\n",
+        "#!/bin/sh\nif [ -f edited.toml ]; then cp edited.toml hut.toml; fi\nexec \"$REAL_GCC\" \"$@\"\n",
     )
     .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();

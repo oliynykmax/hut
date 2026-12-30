@@ -778,3 +778,20 @@ fn uses_cc_arguments_and_reports_warnings_with_an_iso_c_standard() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("unused variable"));
     assert_eq!(project.exit_code("./target/debug/app"), 7);
 }
+
+#[test]
+fn linker_flags_do_not_affect_single_file_compilation() {
+    let project = Project::new();
+    project.configure(
+        "app",
+        "",
+        "compiler = 'gcc'\nextra-ldflags = ['-DLINK_ONLY']",
+    );
+    project.write(
+        "src/main.c",
+        "#ifdef LINK_ONLY\n#error linker arguments reached the compiler\n#endif\nint main(void) { return 7; }",
+    );
+    project.build();
+    assert_eq!(project.exit_code("./target/debug/app"), 7);
+    assert!(project.build().contains("Skipped"));
+}

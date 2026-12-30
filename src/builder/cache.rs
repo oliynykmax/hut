@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -18,7 +18,7 @@ use super::{
     Object, compiler_path, driver_arguments, driver_command, is_cpp_file, split_arguments,
 };
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct FileState {
     path: Vec<u8>,
     resolved: Option<Vec<u8>>,
@@ -149,15 +149,62 @@ pub(super) fn stamp_matches(path: &Path, signature: &[u8]) -> bool {
     fs::read(path).is_ok_and(|stamp| stamp == signature)
 }
 
-pub(super) fn object_is_fresh(object: &Object<'_>, root: &Path) -> bool {
+#[derive(Default)]
+pub(super) struct InputCache {
+    files: HashMap<PathBuf, Option<(FileState, BTreeSet<PathBuf>)>>,
+    search_paths: HashMap<([u8; 32], bool), Vec<PathBuf>>,
+    header_metadata: HashMap<PathBuf, Option<fs::Metadata>>,
+}
+
+impl InputCache {
+    fn file(&mut self, path: &Path) -> Option<&(FileState, BTreeSet<PathBuf>)> {
+        self.files
+            .entry(path.to_path_buf())
+            .or_insert_with(|| {
+                let mut state = FileState::metadata(path);
+                state.metadata?;
+                let bytes = fs::read(path).ok()?;
+                state.digest = Some(Sha256::digest(&bytes).into());
+                let mut probes = BTreeSet::new();
+                optional_headers(&bytes, &mut probes)?;
+                Some((state, probes))
+            })
+            .as_ref()
+    }
+
+    fn header_metadata(&mut self, path: &Path) -> Option<&fs::Metadata> {
+        self.header_metadata
+            .entry(path.to_path_buf())
+            .or_insert_with(|| fs::metadata(path).ok())
+            .as_ref()
+    }
+
+    fn default_search_paths(&mut self, object: &Object<'_>, root: &Path) -> &[PathBuf] {
+        let key = (object.signature, is_cpp_file(object.source));
+        self.search_paths
+            .entry(key)
+            .or_insert_with(|| default_header_search_paths(object, root))
+    }
+}
+
+pub(super) fn object_is_fresh(object: &Object<'_>, root: &Path, cache: &mut InputCache) -> bool {
+    artifact_is_fresh(object, &object.path, root, cache)
+}
+
+pub(super) fn artifact_is_fresh(
+    object: &Object<'_>,
+    artifact: &Path,
+    root: &Path,
+    cache: &mut InputCache,
+) -> bool {
     let stamp = object.path.with_extension("compile");
-    if !object.path.is_file() {
+    if !artifact.is_file() {
         return false;
     }
     let Ok(started) = stamp.metadata().and_then(|metadata| metadata.modified()) else {
         return false;
     };
-    object_signature(object, root, started)
+    object_signature_cached(object, root, started, cache)
         .is_some_and(|signature| stamp_matches(&stamp, &signature))
 }
 
@@ -166,30 +213,37 @@ pub(super) fn object_signature(
     root: &Path,
     started: SystemTime,
 ) -> Option<[u8; 32]> {
+    object_signature_cached(object, root, started, &mut InputCache::default())
+}
+
+fn object_signature_cached(
+    object: &Object<'_>,
+    root: &Path,
+    started: SystemTime,
+    cache: &mut InputCache,
+) -> Option<[u8; 32]> {
     let depfile = fs::read(object.path.with_extension("d")).ok()?;
     let inputs = dependencies(&depfile)?
         .iter()
         .map(|path| root.join(path))
         .chain([object.source.to_path_buf()])
         .collect::<BTreeSet<_>>();
-    let mut states = Vec::new();
+    let mut states = Vec::with_capacity(inputs.len());
     let mut probes = BTreeSet::new();
     for path in &inputs {
-        let mut state = FileState::metadata(path);
+        let (state, file_probes) = cache.file(path)?;
         if state.metadata?.0 > started {
             return None;
         }
-        let bytes = fs::read(path).ok()?;
-        state.digest = Some(Sha256::digest(&bytes).into());
-        states.push(state);
-        optional_headers(&bytes, &mut probes)?;
+        states.push(state.clone());
+        probes.extend(file_probes.iter().cloned());
     }
 
     let mut search_paths = header_search_paths(object, root);
     if !probes.is_empty() {
-        search_paths.extend(default_header_search_paths(object, root));
+        search_paths.extend(cache.default_search_paths(object, root).iter().cloned());
     }
-    let alternatives = alternate_headers(object, &search_paths, &inputs, &probes, started)?;
+    let alternatives = alternate_headers(object, &search_paths, &inputs, &probes, started, cache)?;
     signature((object.signature, states, alternatives)).ok()
 }
 
@@ -268,6 +322,7 @@ fn alternate_headers(
     inputs: &BTreeSet<PathBuf>,
     probes: &BTreeSet<PathBuf>,
     started: SystemTime,
+    cache: &mut InputCache,
 ) -> Option<BTreeSet<Vec<u8>>> {
     // A depfile gives the selected path, but omits both the include spelling
     // and failed lookups. Probe its possible suffixes in each search directory.
@@ -300,17 +355,18 @@ fn alternate_headers(
                 continue;
             };
             let parent = dir.join(parent);
-            if !*directory_exists
-                .entry(parent.clone())
-                .or_insert_with(|| parent.is_dir())
-            {
+            if !*directory_exists.entry(parent.clone()).or_insert_with(|| {
+                cache
+                    .header_metadata(&parent)
+                    .is_some_and(fs::Metadata::is_dir)
+            }) {
                 continue;
             }
             let candidate = parent.join(file);
             if inputs.contains(&candidate) {
                 continue;
             }
-            if let Ok(metadata) = candidate.metadata()
+            if let Some(metadata) = cache.header_metadata(&candidate)
                 && metadata.is_file()
             {
                 if metadata.modified().ok()? > started {
