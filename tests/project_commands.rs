@@ -87,6 +87,136 @@ fn create_lib_refuses_collisions_before_writing() {
 }
 
 #[test]
+#[cfg(unix)]
+fn create_can_retry_after_a_dangling_parent_is_removed() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    std::os::unix::fs::symlink("missing", root.join("src")).unwrap();
+    failed(hut(root, &["create", "lib"]));
+    assert!(!root.join("hut.toml").exists());
+    assert!(!root.join("include").exists());
+    assert!(root.join("src").is_symlink());
+
+    fs::remove_file(root.join("src")).unwrap();
+    succeeded(hut(root, &["create", "lib"]));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn create_removes_its_files_and_directories_after_a_write_failure() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(root, "src/keep.txt", "keep");
+    let output = Command::new("sh")
+        .current_dir(root)
+        .args([
+            "-c",
+            "ulimit -f 0 && trap '' XFSZ && exec \"$@\"",
+            "sh",
+            env!("CARGO_BIN_EXE_hut"),
+            "create",
+            "lib",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!root.join("hut.toml").exists());
+    assert!(!root.join("include").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("src/keep.txt")).unwrap(),
+        "keep"
+    );
+    succeeded(hut(root, &["create", "lib"]));
+}
+
+#[test]
+#[cfg(unix)]
+fn init_prints_quotes_and_percent_characters_in_project_names() {
+    let dir = tempdir().unwrap();
+    let name = "demo\"100%free";
+    succeeded(hut(dir.path(), &["init", name]));
+    let output = succeeded(hut(&dir.path().join(name), &["run"]));
+    assert!(
+        output
+            .lines()
+            .any(|line| line == format!("Hello from {name}!"))
+    );
+}
+
+#[test]
+fn run_propagates_binary_and_script_exit_codes() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "hut.toml",
+        &format!("{PACKAGE}\n[scripts]\nstatus = 'exit 42'\n"),
+    );
+    write(root, "src/main.c", "int main(void) { return 42; }\n");
+    for args in [&["run"][..], &["run", "status"][..]] {
+        let output = hut(root, args);
+        assert_eq!(output.status.code(), Some(42), "{output:?}");
+    }
+}
+
+#[test]
+fn completions_reports_an_unknown_shell() {
+    let dir = tempdir().unwrap();
+    let output = hut(dir.path(), &["completions", "bogus"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(failed(output).contains("Unknown shell 'bogus'"));
+    assert!(!succeeded(hut(dir.path(), &["completions", "bash"])).is_empty());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn completions_reports_a_stdout_write_failure() {
+    let output = Command::new(env!("CARGO_BIN_EXE_hut"))
+        .args(["completions", "bash"])
+        .stdout(fs::File::options().write(true).open("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(failed(output).contains("IO error"));
+}
+
+#[test]
+#[cfg(unix)]
+fn fmt_checks_tests_and_custom_source_headers_without_which() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "hut.toml",
+        &format!("{PACKAGE}\n[build]\nsources = ['app']\n"),
+    );
+    write(root, "app/main.c", "int main(void) { return 0; }\n");
+    write(root, "app/local.h", UNFORMATTED);
+    write(root, "tests/check.c", UNFORMATTED);
+    write(
+        root,
+        "bin/clang-format",
+        "#!/bin/sh\nfor arg do file=$arg; done\ncase $file in\n  */main.c) exit 0 ;;\n  *) printf '%s\\n' \"$file\" >&2; exit 1 ;;\nesac\n",
+    );
+    fs::set_permissions(
+        root.join("bin/clang-format"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_hut"))
+        .current_dir(root)
+        .args(["fmt", "--check"])
+        .env("PATH", root.join("bin"))
+        .output()
+        .unwrap();
+    let stderr = failed(output);
+    assert!(stderr.contains("app/local.h"), "{stderr}");
+    assert!(stderr.contains("tests/check.c"), "{stderr}");
+}
+
+#[test]
 fn init_uses_the_nested_directory_basename() {
     let dir = tempdir().unwrap();
     succeeded(hut(dir.path(), &["init", "apps/demo"]));

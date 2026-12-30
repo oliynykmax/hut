@@ -169,7 +169,10 @@ pub fn cmd_run(
         .map_err(|e| HutError::Other(format!("Failed to run {}: {}", binary.display(), e)))?;
 
     if !status.success() {
-        return Err(HutError::Other(format!("Process exited with {status}")));
+        return Err(HutError::ChildExit {
+            context: "Process exited".into(),
+            status,
+        });
     }
 
     Ok(())
@@ -192,9 +195,10 @@ fn run_script(name: &str, script: &str, args: &[String]) -> HutResult<()> {
         .status()
         .map_err(|error| HutError::Other(format!("Failed to run script '{name}': {error}")))?;
     if !status.success() {
-        return Err(HutError::Other(format!(
-            "Script '{name}' failed with {status}"
-        )));
+        return Err(HutError::ChildExit {
+            context: format!("Script '{name}' failed"),
+            status,
+        });
     }
     Ok(())
 }

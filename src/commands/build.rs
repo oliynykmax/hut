@@ -19,13 +19,12 @@ pub fn cmd_build(release: bool, compiler_override: Option<&str>) -> HutResult<()
         } else {
             compiler.to_owned()
         };
-        hut::builder::compiler_drivers(&config.build.compiler)?;
     }
 
     build_targets(&config, release)?;
 
     if compiler_override.is_some() {
-        config.save(&config_path)?;
+        HutConfig::save_compiler(&config_path, &config.build.compiler)?;
         println!(
             "{} Saved compiler preference '{}' to hut.toml",
             "✓".green().bold(),

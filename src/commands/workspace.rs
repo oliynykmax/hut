@@ -16,6 +16,11 @@ pub fn cmd_workspace(sub: WorkspaceCommand) -> HutResult<()> {
             let member_path = PathBuf::from(&path);
             let canonical = std::fs::canonicalize(&member_path)
                 .map_err(|e| HutError::Other(format!("Invalid path: {e}")))?;
+            if !canonical.is_dir() {
+                return Err(HutError::Other(format!(
+                    "Workspace member '{path}' must be a directory."
+                )));
+            }
 
             let relative = canonical
                 .strip_prefix(config_path.parent().unwrap_or(Path::new(".")))

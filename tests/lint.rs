@@ -42,14 +42,13 @@ SET_BY_HUT = "1"
         "#if !SET_BY_HUT\n#error missing define\n#endif\n",
     )
     .unwrap();
-    for tool in ["which", "gcc", "g++"] {
-        let path = Command::new("which").arg(tool).output().unwrap();
-        assert!(path.status.success(), "missing {tool}");
-        std::os::unix::fs::symlink(
-            String::from_utf8_lossy(&path.stdout).trim(),
-            root.join("bin").join(tool),
-        )
-        .unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    for tool in ["gcc", "g++"] {
+        let executable = std::env::split_paths(&path)
+            .map(|dir| dir.join(tool))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| panic!("missing {tool}"));
+        std::os::unix::fs::symlink(executable, root.join("bin").join(tool)).unwrap();
     }
     dir
 }
@@ -114,4 +113,29 @@ sources = ["tools/bad.cpp"]
     let result = lint(root);
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("broken-target"));
+}
+
+#[test]
+fn lint_checks_discovered_and_explicit_test_sources() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(root.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    fs::create_dir(root.join("tests")).unwrap();
+    fs::write(
+        root.join("tests/check.c"),
+        "#error broken-discovered-test\n",
+    )
+    .unwrap();
+    let discovered = lint(root);
+    assert!(!discovered.status.success());
+    assert!(String::from_utf8_lossy(&discovered.stderr).contains("broken-discovered-test"));
+
+    let manifest = root.join("hut.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[[tests]]\nname = 'check'\nsources = ['custom-check.c']\n");
+    fs::write(manifest, text).unwrap();
+    fs::write(root.join("custom-check.c"), "#error broken-explicit-test\n").unwrap();
+    let explicit = lint(root);
+    assert!(!explicit.status.success());
+    assert!(String::from_utf8_lossy(&explicit.stderr).contains("broken-explicit-test"));
 }

@@ -1,10 +1,10 @@
 // ── cmd_completions ──────────────────────────────────────────────────────────
 
 use clap::CommandFactory;
-use clap_complete::{Shell, generate};
-use colored::Colorize;
+use clap_complete::{Generator, Shell};
+use std::io::Write;
 
-use hut::error::HutResult;
+use hut::error::{HutError, HutResult};
 
 use crate::Cli;
 
@@ -16,17 +16,17 @@ pub fn cmd_completions(shell: &str) -> HutResult<()> {
         "powershell" | "pwsh" => Shell::PowerShell,
         "elvish" => Shell::Elvish,
         _ => {
-            eprintln!(
-                "{} Unknown shell '{}'. Supported: bash, zsh, fish, powershell",
-                "error:".red().bold(),
-                shell
-            );
-            return Ok(());
+            return Err(HutError::Other(format!(
+                "Unknown shell '{shell}'. Supported: bash, zsh, fish, powershell, elvish"
+            )));
         }
     };
 
-    let mut cmd = Cli::command();
-    generate(sh, &mut cmd, "hut", &mut std::io::stdout());
+    let mut cmd = Cli::command().bin_name("hut");
+    cmd.build();
+    let mut stdout = std::io::stdout().lock();
+    sh.try_generate(&cmd, &mut stdout)?;
+    stdout.flush()?;
 
     Ok(())
 }

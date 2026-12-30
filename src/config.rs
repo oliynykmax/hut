@@ -103,6 +103,30 @@ impl HutConfig {
         Ok(())
     }
 
+    pub fn save_compiler(path: &Path, compiler: &str) -> HutResult<()> {
+        let mut document = std::fs::read_to_string(path)?
+            .parse::<DocumentMut>()
+            .map_err(|error| HutError::Config(error.to_string()))?;
+        let build = document
+            .entry("build")
+            .or_insert_with(|| Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or_else(|| HutError::Config("Expected build to be a table".into()))?;
+
+        let mut replacement = toml_edit::Value::from(compiler);
+        if let Some(current) = build.get_mut("compiler").and_then(Item::as_value_mut) {
+            if current.as_str() == Some(compiler) {
+                return Ok(());
+            }
+            *replacement.decor_mut() = current.decor().clone();
+            *current = replacement;
+        } else {
+            build.insert("compiler", Item::Value(replacement));
+        }
+        std::fs::write(path, document.to_string())?;
+        Ok(())
+    }
+
     /// Find hut.toml by walking up from cwd
     pub fn find() -> HutResult<(Self, std::path::PathBuf)> {
         let cwd = std::env::current_dir()?;

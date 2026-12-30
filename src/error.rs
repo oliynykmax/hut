@@ -47,6 +47,12 @@ pub enum HutError {
     #[error("Not a hut project (no hut.toml found)")]
     NotAProject,
 
+    #[error("{context} with {status}")]
+    ChildExit {
+        context: String,
+        status: std::process::ExitStatus,
+    },
+
     #[error("{0}")]
     Other(String),
 }
