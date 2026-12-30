@@ -328,16 +328,22 @@ impl Object<'_> {
     }
 }
 
-pub(crate) fn compile_environment() -> Vec<Option<Vec<u8>>> {
-    cache::environment(&[
-        "CPATH",
-        "C_INCLUDE_PATH",
-        "CPLUS_INCLUDE_PATH",
+pub(crate) fn compile_environment() -> HutResult<impl serde::Serialize> {
+    let root = std::env::current_dir()?;
+    let includes = ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"].map(|variable| {
+        std::env::var_os(variable).map(|paths| {
+            std::env::split_paths(&paths)
+                .map(|path| root.join(path).into_os_string().into_encoded_bytes())
+                .collect::<Vec<_>>()
+        })
+    });
+    let tools = cache::environment(&[
         "SDKROOT",
         "MACOSX_DEPLOYMENT_TARGET",
         "GCC_EXEC_PREFIX",
         "COMPILER_PATH",
-    ])
+    ]);
+    Ok((includes, tools))
 }
 
 fn build(
@@ -384,7 +390,7 @@ fn build(
     let includes = project_includes(config, deps, project_root);
     let cc_state = cache::tool_state(&cc);
     let cxx_state = (cxx != cc).then(|| cache::tool_state(&cxx));
-    let compile_env = compile_environment();
+    let compile_env = compile_environment()?;
     let objects: Vec<Object<'_>> = sources
         .iter()
         .map(|source| {

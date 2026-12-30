@@ -448,7 +448,7 @@ impl Selection {
                     crate::builder::tool_state(&cxx),
                     crate::builder::tool_state(crate::builder::detect_ar()),
                 ),
-                crate::builder::compile_environment(),
+                crate::builder::compile_environment()?,
                 script,
                 &libraries,
                 &cflags,
