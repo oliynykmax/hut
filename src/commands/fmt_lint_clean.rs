@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use colored::Colorize;
 
 use hut::builder;
-use std::process::Command;
 use hut::config::HutConfig;
 use hut::error::{HutError, HutResult};
+use hut::targets::project_targets;
+use std::process::Command;
 
 use crate::commands::{command_exists, find_project_root};
 
@@ -20,7 +21,11 @@ fn project_root_and_config() -> HutResult<(PathBuf, HutConfig)> {
             return Ok((ancestor.to_path_buf(), config));
         }
     }
-    let name = cwd.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let name = cwd
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
     Ok((cwd, HutConfig::default_template(&name)))
 }
 
@@ -33,25 +38,13 @@ pub fn cmd_fmt(check: bool) -> HutResult<()> {
 
     let (project_root, config) = project_root_and_config()?;
 
-    let sources =
-        hut::builder::collect_sources(&config, &project_root).unwrap_or_else(|_| Vec::new());
-
-    let mut files: Vec<PathBuf> = sources
-        .into_iter()
-        .filter(|f| {
-            f.extension()
-                .map(|e| {
-                    e == "c"
-                        || e == "h"
-                        || e == "cpp"
-                        || e == "hpp"
-                        || e == "cc"
-                        || e == "cxx"
-                        || e == "hxx"
-                })
-                .unwrap_or(false)
-        })
-        .collect();
+    let mut files = Vec::new();
+    for target in project_targets(&config)? {
+        files.extend(builder::collect_sources(
+            &target.config_for(&config),
+            &project_root,
+        )?);
+    }
 
     // Also format headers in include dirs
     for inc in &["include", "src"] {
@@ -128,33 +121,49 @@ pub fn cmd_fmt(check: bool) -> HutResult<()> {
 
 pub fn cmd_lint() -> HutResult<()> {
     let (root, config) = project_root_and_config()?;
-    let deps = super::helpers::resolve_project_dependencies(&config)?;
+    let targets = project_targets(&config)?;
+    let deps = super::build::resolve_project_dependencies(&config)?;
     let (cc, cxx) = builder::compiler_drivers(&config.build.compiler)?;
     let tidy = command_exists("clang-tidy");
     let mut checked = 0;
     let mut failed = 0;
-    let includes = builder::project_includes(&config, &deps, &root);
-    for src in builder::collect_sources(&config, &root)? {
-        let flags = hut::flags::collect_flags(
-            &config, &deps, &config.package.name, &includes, &src, false,
-        );
-        let mut cmd = if tidy {
-            let mut cmd = Command::new("clang-tidy");
-            cmd.arg("--allow-no-checks").arg(&src).arg("--");
-            cmd
-        } else {
-            let mut cmd = Command::new(if builder::is_cpp_file(&src) { &cxx } else { &cc });
-            cmd.args(["-fsyntax-only", "-Wall", "-Wextra", "-Wpedantic"]).arg(&src);
-            cmd
-        };
-        println!("  {} {}", "lint".green(), src.display());
-        checked += 1;
-        if !cmd.args(flags.cflags).status()?.success() {
-            failed += 1;
+    for target in targets {
+        let config = target.config_for(&config);
+        let includes = builder::project_includes(&config, &deps, &root);
+        for src in builder::collect_sources(&config, &root)? {
+            let flags = hut::flags::collect_flags(
+                &config,
+                &deps,
+                &config.package.name,
+                &includes,
+                &src,
+                false,
+            );
+            let mut cmd = if tidy {
+                let mut cmd = Command::new("clang-tidy");
+                cmd.arg("--allow-no-checks").arg(&src).arg("--");
+                cmd
+            } else {
+                let mut cmd = Command::new(if builder::is_cpp_file(&src) {
+                    &cxx
+                } else {
+                    &cc
+                });
+                cmd.args(["-fsyntax-only", "-Wall", "-Wextra", "-Wpedantic"])
+                    .arg(&src);
+                cmd
+            };
+            println!("  {} {}", "lint".green(), src.display());
+            checked += 1;
+            if !cmd.args(flags.cflags).status()?.success() {
+                failed += 1;
+            }
         }
     }
     if failed != 0 {
-        return Err(HutError::Other(format!("Lint failed for {failed} of {checked} files")));
+        return Err(HutError::Other(format!(
+            "Lint failed for {failed} of {checked} files"
+        )));
     }
     println!("{} Linted {checked} source file(s).", "✓".green());
     Ok(())

@@ -57,7 +57,7 @@ mod tests {
     #[test]
     fn test_reexport_lockfile() {
         let lock = super::Lockfile::new();
-        assert_eq!(lock.version, 1);
+        assert_eq!(lock.version, crate::lockfile::CURRENT_LOCK_VERSION);
         assert!(lock.packages.is_empty());
     }
 

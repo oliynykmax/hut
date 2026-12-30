@@ -26,20 +26,6 @@ pub fn lockfile_path() -> PathBuf {
 
 // ── Compiler detection ───────────────────────────────────────────────────
 
-pub fn resolve_project_dependencies(
-    config: &hut::HutConfig,
-) -> HutResult<Vec<hut::package::ResolvedDependency>> {
-    if config.dependencies.is_empty()
-        && config.build_dependencies.is_empty()
-        && config.test_dependencies.is_empty()
-    {
-        return Ok(Vec::new());
-    }
-    let lock = hut::Lockfile::load(&lockfile_path())?;
-    let index = hut::index::PackagesIndex::load_builtin()?;
-    hut::resolver::resolve_dependencies(config, &lock, &index, &cache_dir())
-}
-
 /// Scan for available C compilers on the system
 pub fn available_compilers() -> Vec<String> {
     hut::builder::NAMED_COMPILERS
