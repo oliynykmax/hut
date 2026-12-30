@@ -45,6 +45,7 @@ pub fn cmd_remove(pkg: &str) -> HutResult<()> {
         } else if !retained.contains(pkg) {
             lockfile.remove(pkg);
         }
+        lockfile.packages.retain(|_, pin| !pin.is_link());
         lockfile.save(&lock_path)?;
     }
     println!("{} {} from hut.toml", "Removed".green().bold(), pkg.bold());

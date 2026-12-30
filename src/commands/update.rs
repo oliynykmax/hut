@@ -3,6 +3,7 @@ use colored::Colorize;
 use crate::commands::cache_dir;
 use hut::config::HutConfig;
 use hut::error::HutResult;
+use hut::fetcher::linked_package_path;
 use hut::index::PackagesIndex;
 use hut::lockfile::Lockfile;
 use hut::resolver::resolve_and_lock_dependencies;
@@ -11,6 +12,7 @@ pub fn cmd_update(pkg: Option<&str>) -> HutResult<()> {
     let (config, config_path) = HutConfig::find()?;
     let lock_path = config_path.with_file_name("hut.lock");
     let mut lockfile = Lockfile::load(&lock_path)?;
+    let cache = cache_dir();
     let names = config
         .dependencies
         .keys()
@@ -25,17 +27,25 @@ pub fn cmd_update(pkg: Option<&str>) -> HutResult<()> {
             );
             return Ok(());
         }
-        lockfile.remove(target);
+        if linked_package_path(&cache, target)?.is_none() {
+            lockfile.remove(target);
+        }
     } else if names.count() == 0 {
         println!("{}", "No dependencies to update.".dimmed());
         return Ok(());
     } else {
-        lockfile.packages.clear();
+        let mut linked = Vec::new();
+        for name in lockfile.packages.keys() {
+            if linked_package_path(&cache, name)?.is_some() {
+                linked.push(name.as_str());
+            }
+        }
+        lockfile.packages = lockfile.git_pins_reachable_from(linked);
     }
 
     let index = PackagesIndex::load_builtin()?;
     println!("{} dependencies...", "Updating".bold().cyan());
-    let (_, lockfile) = resolve_and_lock_dependencies(&config, &lockfile, &index, &cache_dir())?;
+    let (_, lockfile) = resolve_and_lock_dependencies(&config, &lockfile, &index, &cache)?;
     lockfile.save(&lock_path)?;
     println!("{} dependencies updated.", "Updated".green().bold());
     Ok(())
