@@ -415,11 +415,18 @@ impl Selection {
                     None
                 }
             });
-        let libraries = if script.is_none() {
-            self.libraries()
-        } else {
-            Vec::new()
-        };
+        let mut libraries = Vec::new();
+        if script.is_none() {
+            for (library, patterns) in self.libraries() {
+                let sources = fetcher::expand_sources(&library, &self.path, &patterns)?;
+                libraries.push((library, sources));
+            }
+        }
+        let needs_cxx = libraries.iter().any(|(_, sources)| {
+            sources
+                .iter()
+                .any(|source| crate::builder::is_cpp_file(source))
+        });
         let mut library_paths = Vec::new();
         if script.is_some() || !libraries.is_empty() {
             let (cc, cxx) = crate::builder::compiler_drivers(preference)?;
@@ -441,6 +448,7 @@ impl Selection {
                     crate::builder::tool_state(&cxx),
                     crate::builder::tool_state(crate::builder::detect_ar()),
                 ),
+                crate::builder::compile_environment(),
                 script,
                 &libraries,
                 &cflags,
@@ -461,11 +469,10 @@ impl Selection {
                         Some((&cc, &cxx)),
                     )?;
                 } else {
-                    for (library, patterns) in &libraries {
-                        let sources = fetcher::expand_sources(library, &self.path, patterns)?;
+                    for (library, sources) in &libraries {
                         fetcher::compile_archive(
                             library,
-                            &sources,
+                            sources,
                             &include_paths,
                             &defines,
                             &cflags,
@@ -532,6 +539,7 @@ impl Selection {
             package: self.package,
             include_paths,
             library_paths,
+            needs_cxx,
             link_libraries: libs,
             cflags,
             ldflags,

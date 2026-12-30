@@ -259,6 +259,8 @@ pub struct ResolvedDependency {
     pub include_paths: Vec<PathBuf>,
     /// Library paths for linking
     pub library_paths: Vec<PathBuf>,
+    /// True when a source archive needs the C++ driver at final link time.
+    pub needs_cxx: bool,
     /// Libraries to link against
     pub link_libraries: Vec<String>,
     /// Compiler flags inherited from this dependency
@@ -581,6 +583,7 @@ framework = "unity"
             package: pkg,
             include_paths: vec![std::path::PathBuf::from("/home/user/.hut/testlib/include")],
             library_paths: vec![std::path::PathBuf::from("/home/user/.hut/testlib/lib")],
+            needs_cxx: false,
             link_libraries: vec!["m".into(), "pthread".into()],
             cflags: vec!["-DFROM_DEP".into(), "-pthread".into()],
             ldflags: vec!["-ldl".into()],

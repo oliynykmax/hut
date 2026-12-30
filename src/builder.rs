@@ -328,6 +328,18 @@ impl Object<'_> {
     }
 }
 
+pub(crate) fn compile_environment() -> Vec<Option<Vec<u8>>> {
+    cache::environment(&[
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "SDKROOT",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "GCC_EXEC_PREFIX",
+        "COMPILER_PATH",
+    ])
+}
+
 fn build(
     config: &HutConfig,
     deps: &[ResolvedDependency],
@@ -357,10 +369,11 @@ fn build(
     let (cc, cxx) = compiler_drivers(&config.build.compiler)?;
     let link_driver = match kind {
         BuildKind::StaticLib => detect_ar(),
-        _ if cxx_source.is_some() => &cxx,
+        _ if cxx_source.is_some() || deps.iter().any(|dep| dep.needs_cxx) => &cxx,
         _ => &cc,
     };
-    let uses_ftlc = (is_ftlc_driver(&cc) && sources.iter().any(|source| is_c_file(source)))
+    let uses_ftlc = is_ftlc_driver(link_driver)
+        || (is_ftlc_driver(&cc) && sources.iter().any(|source| is_c_file(source)))
         || (is_ftlc_driver(&cxx) && cxx_source.is_some());
     if kind == BuildKind::SharedLib && uses_ftlc {
         return Err(HutError::Build(format!(
@@ -371,15 +384,7 @@ fn build(
     let includes = project_includes(config, deps, project_root);
     let cc_state = cache::tool_state(&cc);
     let cxx_state = (cxx != cc).then(|| cache::tool_state(&cxx));
-    let compile_env = cache::environment(&[
-        "CPATH",
-        "C_INCLUDE_PATH",
-        "CPLUS_INCLUDE_PATH",
-        "SDKROOT",
-        "MACOSX_DEPLOYMENT_TARGET",
-        "GCC_EXEC_PREFIX",
-        "COMPILER_PATH",
-    ]);
+    let compile_env = compile_environment();
     let objects: Vec<Object<'_>> = sources
         .iter()
         .map(|source| {

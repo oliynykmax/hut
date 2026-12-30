@@ -331,6 +331,7 @@ mod tests {
             },
             include_paths: vec![],
             library_paths: vec![],
+            needs_cxx: false,
             link_libraries: vec![],
             cflags,
             ldflags,
