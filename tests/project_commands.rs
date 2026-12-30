@@ -188,3 +188,34 @@ fn fmt_checks_and_formats_nested_project_headers() {
         assert_eq!(fs::read_to_string(root.join(path)).unwrap(), UNFORMATTED);
     }
 }
+
+#[test]
+fn fmt_keeps_external_include_directories_read_only() {
+    if !has_clang_format() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("app");
+    write(
+        &root,
+        "hut.toml",
+        &format!("{PACKAGE}[build]\ninclude-dirs=['../sdk']\n"),
+    );
+    write(&root, "include/api.h", UNFORMATTED);
+    write(dir.path(), "sdk/vendor.h", UNFORMATTED);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        dir.path().join("sdk/vendor.h"),
+        root.join("include/vendor.h"),
+    )
+    .unwrap();
+    succeeded(hut(&root, &["fmt"]));
+    assert_ne!(
+        fs::read_to_string(root.join("include/api.h")).unwrap(),
+        UNFORMATTED
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("sdk/vendor.h")).unwrap(),
+        UNFORMATTED
+    );
+}
