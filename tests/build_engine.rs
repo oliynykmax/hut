@@ -126,6 +126,127 @@ fn rebuilds_header_dependents_and_changed_compile_flags() {
     assert_eq!(project.exit_code("./target/debug/app"), 9);
 }
 
+fn header_precedence(compiler: &str, cc: Option<&std::ffi::OsStr>) {
+    let results = [true, false].map(|existing| {
+        let project = Project::new();
+        project.configure(
+            "app",
+            "",
+            &format!("compiler = '{compiler}'\ninclude_dirs = ['override', 'default']"),
+        );
+        project.write(
+            "src/main.c",
+            "#include <api/value.h>\nint main(void) { return VALUE; }",
+        );
+        project.write("default/api/value.h", "#define VALUE 11\n");
+        if existing {
+            fs::create_dir_all(project.root().join("override/api")).unwrap();
+        }
+        let build = || {
+            let mut command = project.hut();
+            if let Some(cc) = cc {
+                command.env("CC", cc);
+            }
+            run(&mut command)
+        };
+        build();
+        assert_eq!(project.exit_code("./target/debug/app"), 11);
+        assert!(build().contains("Skipped"));
+
+        project.write("override/api/value.h", "#define VALUE 22\n");
+        build();
+        let value = project.exit_code("./target/debug/app");
+        assert!(build().contains("Skipped"));
+        value
+    });
+    assert_eq!(
+        results,
+        [22, 22],
+        "existing and newly created include directories"
+    );
+}
+
+#[test]
+fn gcc_rebuilds_when_a_higher_priority_header_appears() {
+    header_precedence("gcc", None);
+}
+
+#[test]
+fn clang_rebuilds_when_a_higher_priority_header_appears() {
+    header_precedence("clang", None);
+}
+
+#[test]
+fn ftlc_rebuilds_when_a_higher_priority_header_appears() {
+    if let Some(ftlc) = std::env::var_os("HUT_TEST_FTLC") {
+        header_precedence("auto", Some(&ftlc));
+    }
+}
+
+#[test]
+fn rebuilds_when_an_isystem_header_changes() {
+    let project = Project::new();
+    project.configure(
+        "app",
+        "",
+        "compiler = 'gcc'\nextra_cflags = ['-isystem', 'vendor headers']",
+    );
+    project.write(
+        "src/main.c",
+        "#include <value.h>\nint main(void) { return VALUE; }",
+    );
+    project.write("vendor headers/value.h", "#define VALUE 30\n");
+    project.build();
+    assert_eq!(project.exit_code("./target/debug/app"), 30);
+    assert!(project.build().contains("Skipped"));
+
+    project.write("vendor headers/value.h", "#define VALUE 40\n");
+    project.build();
+    assert_eq!(project.exit_code("./target/debug/app"), 40);
+    assert!(project.build().contains("Skipped"));
+}
+
+fn repeated_flag_pairs(padding: &str) {
+    let project = Project::new();
+    project.configure(
+        "app",
+        "",
+        &format!(
+            "compiler = 'gcc'\nextra_cflags = ['-include', 'first.h', '-include', 'second header.h', '-DMODE=1', '-UMODE', '-DMODE=1'{padding}]\nextra_ldflags = ['-L', 'absent', '-L', 'library directory', '-lhelper']"
+        ),
+    );
+    project.write("first.h", "#define FIRST 3\n");
+    project.write("second header.h", "#define SECOND 4\n");
+    project.write("helper.c", "int helper(void) { return 5; }\n");
+    project.write(
+        "src/main.c",
+        "int helper(void); int main(void) { return FIRST + SECOND + MODE + helper(); }",
+    );
+    run(project
+        .command("gcc")
+        .args(["-c", "helper.c", "-o", "helper.o"]));
+    fs::create_dir(project.root().join("library directory")).unwrap();
+    run(project
+        .command("ar")
+        .args(["rcs", "library directory/libhelper.a", "helper.o"]));
+    project.build();
+    assert_eq!(project.exit_code("./target/debug/app"), 13);
+    assert!(project.build().contains("Skipped"));
+}
+
+#[test]
+fn preserves_repeated_compiler_and_linker_options() {
+    repeated_flag_pairs("");
+}
+
+#[test]
+fn preserves_repeated_compiler_and_linker_options_in_response_files() {
+    let padding = (0..1000)
+        .map(|index| format!(", '-DHUT_PADDING_{index}=123456789012345678901234567890'"))
+        .collect::<String>();
+    repeated_flag_pairs(&padding);
+}
+
 #[test]
 fn archives_the_current_sources_and_keeps_target_objects_isolated() {
     let project = Project::new();
@@ -202,7 +323,7 @@ fn relinks_replaced_libraries_and_link_flag_changes_without_recompiling() {
     project.configure(
         "app",
         "",
-        "compiler = 'gcc'\nextra_ldflags = ['libfirst.a', '-L.', '-lsecond']",
+        "compiler = 'gcc'\nextra_ldflags = ['libfirst.a', '-L', 'absent', '-L', '.', '-lsecond']",
     );
     let archive = |name, value| {
         project.write(
@@ -238,7 +359,7 @@ fn relinks_replaced_libraries_and_link_flag_changes_without_recompiling() {
     project.configure(
         "app",
         "",
-        "compiler = 'gcc'\nextra_ldflags = ['libfirst.a', '-L.', '-lsecond', '-pthread']",
+        "compiler = 'gcc'\nextra_ldflags = ['libfirst.a', '-L', 'absent', '-L', '.', '-lsecond', '-pthread']",
     );
     let output = project.build();
     assert!(

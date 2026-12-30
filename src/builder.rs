@@ -311,7 +311,7 @@ impl Object<'_> {
             .arg(self.source)
             .arg("-o")
             .arg(&self.path)
-            .args(["-MMD", "-MF"])
+            .args(["-MD", "-MF"])
             .arg(&depfile)
             .args(["-MT", "hut"]);
         push_flags(&mut cmd, &self.flags, &self.path.with_extension("rsp"))?;
@@ -319,9 +319,9 @@ impl Object<'_> {
         let failure = format!("Compilation of {} failed", self.source.display());
         run_tool(&mut cmd, &failure, false)?;
 
-        if depfile.is_file() {
+        if let Some(signature) = cache::object_signature(self, project_root, started) {
             let mut file = File::create(stamp)?;
-            file.write_all(&self.signature)?;
+            file.write_all(&signature)?;
             file.set_modified(started)?;
         }
         Ok(())
@@ -414,7 +414,7 @@ fn build(
 
     let stale: Vec<_> = objects
         .iter()
-        .filter(|object| !cache::object_is_fresh(object))
+        .filter(|object| !cache::object_is_fresh(object, project_root))
         .collect();
     let cached = objects.len() - stale.len();
     if cached > 0 {
