@@ -80,9 +80,6 @@ pub enum Commands {
         /// Build in release mode
         #[arg(long, short)]
         release: bool,
-        /// JIT compile and run via libtcc (no binaries written)
-        #[arg(long)]
-        jit: bool,
     },
 
     /// Discover and run test targets
@@ -289,12 +286,10 @@ mod tests {
                 target,
                 args,
                 release,
-                jit,
             } => {
                 assert!(target.is_none());
                 assert!(args.is_empty());
                 assert!(!release);
-                assert!(!jit);
             }
             _ => panic!("expected Run"),
         }
@@ -319,15 +314,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_run_jit() {
-        let cli = Cli::try_parse_from(["hut", "run", "--jit"]).unwrap();
-        match cli.command {
-            Commands::Run { jit, .. } => assert!(jit),
-            _ => panic!("expected Run"),
-        }
-    }
-
-    #[test]
     fn test_parse_run_with_target() {
         let cli = Cli::try_parse_from(["hut", "run", "bench"]).unwrap();
         match cli.command {
@@ -344,18 +330,6 @@ mod tests {
             Commands::Run { target, args, .. } => {
                 assert_eq!(target.unwrap(), "bench");
                 assert_eq!(args, vec!["--verbose", "-n", "10"]);
-            }
-            _ => panic!("expected Run"),
-        }
-    }
-
-    #[test]
-    fn test_parse_run_jit_with_args() {
-        let cli = Cli::try_parse_from(["hut", "run", "--jit", "--", "arg1"]).unwrap();
-        match cli.command {
-            Commands::Run { jit, args, .. } => {
-                assert!(jit);
-                assert_eq!(args, vec!["arg1"]);
             }
             _ => panic!("expected Run"),
         }

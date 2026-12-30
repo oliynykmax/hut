@@ -324,8 +324,8 @@ fn alternate_headers(
 }
 
 // Read the first Make rule. -MP can add empty rules for headers after it.
-fn dependencies(depfile: &[u8]) -> Option<Vec<PathBuf>> {
-    let mut bytes = depfile.strip_prefix(b"hut:")?.iter().copied().peekable();
+pub(crate) fn dependencies(depfile: &[u8]) -> Option<Vec<PathBuf>> {
+    let mut bytes = skip_dep_target(depfile)?.iter().copied().peekable();
     let mut paths = Vec::new();
     let mut word = Vec::new();
     while let Some(byte) = bytes.next() {
@@ -354,6 +354,28 @@ fn dependencies(depfile: &[u8]) -> Option<Vec<PathBuf>> {
         paths.push(path_from_bytes(word)?);
     }
     (!paths.is_empty()).then_some(paths)
+}
+
+fn skip_dep_target(depfile: &[u8]) -> Option<&[u8]> {
+    let mut index = 0;
+    while index < depfile.len() {
+        match depfile[index] {
+            b'\\' => index += 2,
+            b':' => {
+                let rest = &depfile[index + 1..];
+                if rest
+                    .first()
+                    .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                {
+                    return Some(rest);
+                }
+                index += 1;
+            }
+            b'\n' | b'\r' => return None,
+            _ => index += 1,
+        }
+    }
+    None
 }
 
 #[cfg(unix)]

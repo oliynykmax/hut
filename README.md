@@ -265,7 +265,7 @@ hut needs a C/C++ compiler toolchain on your system:
 | **gcc**, **clang**, or **ftlc** | Compiles C/C++ projects | `apt install gcc`, `apt install clang`, or [install Rysana FTLC](https://github.com/rysana-os/ftlc) |
 | **g++** or **clang++** | Compiles C++ projects with GCC or Clang | `apt install g++` or comes with clang |
 | **git** | Fetches git-based package dependencies | `apt install git` |
-| **libtcc** | JIT compilation via `hut run --jit` (optional) | `apt install tcc libtcc-dev` |
+| **tcc** | Optional fast C compiler (`--compiler tcc`) | `apt install tcc` |
 | **Rust** | Builds hut itself from source | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
 
 ### Choose a compiler

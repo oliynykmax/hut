@@ -17,7 +17,7 @@ use crate::include;
 use crate::package::{BuildKind, ResolvedDependency};
 
 mod cache;
-pub(crate) use cache::tool_state;
+pub(crate) use cache::{dependencies, tool_state};
 
 pub const NAMED_COMPILERS: &[&str] = &["gcc", "clang", "ftlc"];
 
@@ -396,7 +396,7 @@ impl Object<'_> {
         add_source_arg(&mut cmd, self.source);
         cmd.arg("-o").arg(&self.path);
         push_flags(&mut cmd, &self.flags, &self.path.with_extension("rsp"))?;
-        cmd.args(["-MD", "-MF"]).arg(&depfile).args(["-MT", "hut"]);
+        cmd.args(["-MD", "-MF"]).arg(&depfile);
         let started = SystemTime::now();
         let failure = format!("Compilation of {} failed", self.source.display());
         run_tool(&mut cmd, &failure, false)?;

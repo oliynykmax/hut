@@ -1171,42 +1171,6 @@ fn test_create_raylib_template() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Test 12: Run with --jit (just-in-time compilation)
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[test]
-fn test_run_jit() {
-    let dir = TempDir::new().unwrap();
-
-    // Init a C project
-    let out = hut(&["init", "jitproj"], dir.path());
-    assert_success(&out, "hut init jitproj");
-
-    let proj = dir.path().join("jitproj");
-
-    // Run with --jit
-    let out = hut(&["run", "--jit"], &proj);
-
-    // Check if libtcc is missing
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-
-    if !out.status.success() && (stderr.contains("libtcc") || stderr.contains("tcc")) {
-        println!(
-            "SKIP: libtcc not available — cannot run JIT tests. stderr: {stderr}"
-        );
-        return;
-    }
-
-    assert_success(&out, "hut run --jit");
-
-    assert!(
-        stdout.contains("Hello") || stdout.contains("hello"),
-        "Expected 'Hello' or 'hello' in JIT run output, got: {stdout}"
-    );
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
 // Test 13: Build with --compiler flag
 // ═══════════════════════════════════════════════════════════════════════════
 

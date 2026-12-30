@@ -22,7 +22,6 @@ pub mod builder;
 pub mod fetcher;
 pub mod http;
 pub mod include;
-pub mod jit;
 pub mod resolver;
 pub mod targets;
 

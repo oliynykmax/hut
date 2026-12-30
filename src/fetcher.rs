@@ -634,7 +634,7 @@ impl ArchiveCompiler<'_> {
         }
         let mut paths = BTreeSet::new();
         for source in sources {
-            let output = self.command(source).args(["-M", "-MT", "hut"]).output()?;
+            let output = self.command(source).arg("-M").output()?;
             if !output.status.success() {
                 return Err(HutError::Build(format!(
                     "Dependency scan of {} failed:\n{}",
@@ -642,7 +642,7 @@ impl ArchiveCompiler<'_> {
                     String::from_utf8_lossy(&output.stderr)
                 )));
             }
-            paths.extend(dependency_paths(&output.stdout).ok_or_else(|| {
+            paths.extend(crate::builder::dependencies(&output.stdout).ok_or_else(|| {
                 HutError::Build(format!("Invalid dependency list for {}", source.display()))
             })?);
         }
@@ -689,47 +689,4 @@ impl ArchiveCompiler<'_> {
         std::fs::rename(archive, dest.join(lib_name))?;
         Ok(())
     }
-}
-
-fn dependency_paths(output: &[u8]) -> Option<Vec<PathBuf>> {
-    let mut bytes = output.strip_prefix(b"hut:")?.iter().copied().peekable();
-    let mut paths = Vec::new();
-    let mut word = Vec::new();
-    while let Some(byte) = bytes.next() {
-        match (byte, bytes.peek()) {
-            (b'\\', Some(b'\n')) => {
-                bytes.next();
-            }
-            (b'\\', Some(b'\r')) => {
-                bytes.next();
-                if bytes.next() != Some(b'\n') {
-                    return None;
-                }
-            }
-            (b'\\', Some(b' ' | b'\t' | b'#' | b':' | b'\\')) | (b'$', Some(b'$')) => {
-                word.push(bytes.next()?);
-            }
-            (b'\n' | b'\r' | b'#', _) => break,
-            (b' ' | b'\t', _) if !word.is_empty() => {
-                paths.push(dependency_path(std::mem::take(&mut word))?);
-            }
-            (b' ' | b'\t', _) => (),
-            _ => word.push(byte),
-        }
-    }
-    if !word.is_empty() {
-        paths.push(dependency_path(word)?);
-    }
-    (!paths.is_empty()).then_some(paths)
-}
-
-#[cfg(unix)]
-fn dependency_path(bytes: Vec<u8>) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-    Some(std::ffi::OsString::from_vec(bytes).into())
-}
-
-#[cfg(not(unix))]
-fn dependency_path(bytes: Vec<u8>) -> Option<PathBuf> {
-    String::from_utf8(bytes).ok().map(PathBuf::from)
 }
