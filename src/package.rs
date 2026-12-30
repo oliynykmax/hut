@@ -210,6 +210,34 @@ impl Default for BuildConfig {
     }
 }
 
+impl BuildConfig {
+    pub(crate) fn standard_flag(&self, is_cpp: bool) -> Option<String> {
+        let standard = if is_cpp {
+            self.cpp_standard.as_deref()?
+        } else {
+            &self.c_standard
+        }
+        .trim();
+        if standard.is_empty() {
+            return None;
+        }
+        let flag = if let Some(version) = standard.strip_prefix("gnu") {
+            if is_cpp && !version.starts_with("++") {
+                format!("gnu++{version}")
+            } else {
+                standard.to_owned()
+            }
+        } else if standard.starts_with('c') {
+            standard.to_owned()
+        } else if is_cpp {
+            format!("c++{standard}")
+        } else {
+            format!("c{standard}")
+        };
+        Some(format!("-std={flag}"))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PlatformBuildConfig {
     #[serde(default)]

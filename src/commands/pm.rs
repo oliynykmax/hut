@@ -20,14 +20,22 @@ pub fn cmd_publish() -> HutResult<()> {
     println!();
     println!("To make your package installable with hut:");
     println!();
-    println!("  1. Push your code to GitHub.");
+    println!("  1. Push your code to a Git repository.");
     println!("  2. Add a hut.toml with [package] metadata.");
     println!("  3. Users can install it by adding your package to");
     println!("     ~/.config/hut/packages.toml:");
     println!();
-    println!("     [packages.{}]", config.package.name);
-    println!("     repo = \"yourgithub/{}", config.package.name);
-    println!("     includes = [\"include\"]");
+    let mut snippet = toml_edit::DocumentMut::new();
+    let mut package = toml_edit::Table::new();
+    package["repo"] = toml_edit::value(format!("yourgithub/{}", config.package.name));
+    package["includes"] = toml_edit::value(["include"].into_iter().collect::<toml_edit::Array>());
+    let mut packages = toml_edit::Table::new();
+    packages.set_implicit(true);
+    packages[&config.package.name] = toml_edit::Item::Table(package);
+    snippet["packages"] = toml_edit::Item::Table(packages);
+    for line in snippet.to_string().lines() {
+        println!("     {line}");
+    }
     println!();
 
     Ok(())

@@ -26,24 +26,14 @@ pub fn resolve_and_lock_dependencies(
     index: &PackagesIndex,
     cache_dir: &Path,
 ) -> HutResult<(Vec<ResolvedDependency>, Lockfile)> {
-    let mut requirements = Requirements::new();
-    add_requirements(
-        &mut requirements,
-        &config.package.name,
-        config
-            .dependencies
-            .iter()
-            .chain(&config.build_dependencies)
-            .chain(&config.test_dependencies),
-    )?;
     let mut resolver = Resolver {
         lockfile,
         index,
         cache_dir,
         refs: BTreeMap::new(),
+        unlocked: None,
     };
-    let mut selected = BTreeMap::new();
-    resolver.select(requirements, &mut selected)?;
+    let mut selected = resolver.select_graph(config)?;
 
     let linked = selected
         .values()
@@ -152,25 +142,64 @@ fn semver_requirements(requirements: &[Requirement]) -> Vec<VersionReq> {
         .collect()
 }
 
+enum SelectionError {
+    Conflict(HutError),
+    Fatal(HutError),
+}
+
+impl From<HutError> for SelectionError {
+    fn from(error: HutError) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+impl From<SelectionError> for HutError {
+    fn from(error: SelectionError) -> Self {
+        match error {
+            SelectionError::Conflict(error) | SelectionError::Fatal(error) => error,
+        }
+    }
+}
+
 struct Resolver<'a> {
     lockfile: &'a Lockfile,
     index: &'a PackagesIndex,
     cache_dir: &'a Path,
     refs: BTreeMap<String, RemoteRefs>,
+    unlocked: Option<&'a str>,
 }
 
 impl Resolver<'_> {
+    fn select_graph(
+        &mut self,
+        config: &HutConfig,
+    ) -> Result<BTreeMap<String, Selection>, SelectionError> {
+        let mut requirements = Requirements::new();
+        add_requirements(
+            &mut requirements,
+            &config.package.name,
+            config
+                .dependencies
+                .iter()
+                .chain(&config.build_dependencies)
+                .chain(&config.test_dependencies),
+        )?;
+        let mut selected = BTreeMap::new();
+        self.select(requirements, &mut selected)?;
+        Ok(selected)
+    }
+
     fn select(
         &mut self,
         requirements: Requirements,
         selected: &mut BTreeMap<String, Selection>,
-    ) -> HutResult<()> {
+    ) -> Result<(), SelectionError> {
         for (name, selection) in selected.iter() {
             if !matches_requirements(&selection.pin.version, &requirements[name]) {
-                return Err(HutError::VersionNotFound(
+                return Err(SelectionError::Conflict(HutError::VersionNotFound(
                     name.clone(),
                     describe_requirements(&requirements[name]),
-                ));
+                )));
             }
         }
         let Some((name, constraints)) = requirements
@@ -187,7 +216,8 @@ impl Resolver<'_> {
                     "Linked package {name} at {} declares package {}",
                     path.display(),
                     config.package.name
-                )));
+                ))
+                .into());
             }
             let pin = LockedPackage {
                 name: name.clone(),
@@ -205,56 +235,61 @@ impl Resolver<'_> {
             );
         }
 
-        let entry = self
-            .index
-            .find(name)
-            .ok_or_else(|| HutError::PackageNotFound(name.clone()))?;
-        let repo = self.index.repo_url(name)?;
+        let entry = self.index.find(name);
         let mut first_conflict = None;
         let mut attempted = None;
-
-        if let Some(pin) = self
-            .lockfile
-            .get(name)
-            .filter(|pin| !pin.is_link() && matches_requirements(&pin.version, constraints))
-        {
+        if let Some(pin) = self.lockfile.get(name).filter(|pin| {
+            self.unlocked != Some(name.as_str())
+                && !pin.is_link()
+                && matches_requirements(&pin.version, constraints)
+        }) {
             let (revision, path, integrity) =
                 fetcher::fetch_locked_revision(self.cache_dir, pin, self.lockfile.version)?;
-            let locked_repo = pin.resolved.as_str();
-            let candidate = Selection::git(name, locked_repo, &revision, path, integrity, entry)?;
-            match self.try_candidate(requirements.clone(), selected, candidate) {
-                Ok(()) => return Ok(()),
-                Err(e) if can_try_another_version(&e) => first_conflict = Some(e),
-                Err(e) => return Err(e),
-            }
-            if locked_repo == repo {
-                attempted = Some(revision.commit);
+            if entry.is_some() || path.join("hut.toml").is_file() {
+                let candidate =
+                    Selection::git(name, &pin.resolved, &revision, path, integrity, entry)?;
+                match self.try_candidate(requirements.clone(), selected, candidate) {
+                    Ok(()) => return Ok(()),
+                    Err(SelectionError::Conflict(e)) => first_conflict = Some(e),
+                    Err(e) => return Err(e),
+                }
+                attempted = Some((pin.resolved.as_str(), revision));
             }
         }
 
+        let Some(entry) = entry else {
+            return Err(SelectionError::Conflict(
+                first_conflict.unwrap_or_else(|| HutError::PackageNotFound(name.clone())),
+            ));
+        };
+        let repo = self.index.repo_url(name)?;
         if !self.refs.contains_key(&repo) {
             self.refs.insert(repo.clone(), RemoteRefs::load(&repo)?);
         }
         let versions = self.refs[&repo].candidates(&semver_requirements(constraints));
         for revision in versions {
-            if attempted.as_ref() == Some(&revision.commit) {
+            if attempted.as_ref().is_some_and(|(source, tried)| {
+                *source == repo
+                    && tried.version == revision.version
+                    && tried.commit == revision.commit
+            }) {
                 continue;
             }
             let (path, integrity) =
                 fetcher::fetch_revision(self.cache_dir, name, &repo, &revision, None)?;
-            let candidate = Selection::git(name, &repo, &revision, path, integrity, entry)?;
+            let candidate = Selection::git(name, &repo, &revision, path, integrity, Some(entry))?;
             match self.try_candidate(requirements.clone(), selected, candidate) {
                 Ok(()) => return Ok(()),
-                Err(e) if can_try_another_version(&e) => {
+                Err(SelectionError::Conflict(e)) => {
                     first_conflict.get_or_insert(e);
                 }
                 Err(e) => return Err(e),
             }
         }
 
-        Err(first_conflict.unwrap_or_else(|| {
-            HutError::VersionNotFound(name.clone(), describe_requirements(constraints))
-        }))
+        Err(SelectionError::Conflict(first_conflict.unwrap_or_else(
+            || HutError::VersionNotFound(name.clone(), describe_requirements(constraints)),
+        )))
     }
 
     fn try_candidate(
@@ -262,7 +297,7 @@ impl Resolver<'_> {
         mut requirements: Requirements,
         selected: &mut BTreeMap<String, Selection>,
         selection: Selection,
-    ) -> HutResult<()> {
+    ) -> Result<(), SelectionError> {
         let name = selection.pin.name.clone();
         let package = &selection.package;
         add_requirements(
@@ -273,6 +308,22 @@ impl Resolver<'_> {
                 .iter()
                 .chain(&package.build_dependencies),
         )?;
+
+        let mut pending = selection.pin.dependencies.keys().collect::<Vec<_>>();
+        let mut visited = BTreeSet::new();
+        while let Some(dependency) = pending.pop() {
+            if dependency == &name {
+                return Err(SelectionError::Conflict(HutError::Resolution(format!(
+                    "Dependency cycle involving {name}"
+                ))));
+            }
+            if visited.insert(dependency)
+                && let Some(previous) = selected.get(dependency)
+            {
+                pending.extend(previous.pin.dependencies.keys());
+            }
+        }
+
         selected.insert(name.clone(), selection);
         let result = self.select(requirements, selected);
         if result.is_err() {
@@ -280,13 +331,6 @@ impl Resolver<'_> {
         }
         result
     }
-}
-
-fn can_try_another_version(error: &HutError) -> bool {
-    matches!(
-        error,
-        HutError::VersionNotFound(..) | HutError::PackageNotFound(..)
-    )
 }
 
 struct Selection {
@@ -323,7 +367,7 @@ impl Selection {
         revision: &GitRevision,
         path: PathBuf,
         integrity: String,
-        entry: &PackageEntry,
+        entry: Option<&PackageEntry>,
     ) -> HutResult<Self> {
         let manifest = path.join("hut.toml");
         let config = if manifest.is_file() {
@@ -331,6 +375,7 @@ impl Selection {
         } else {
             let mut config = HutConfig::default_template(name);
             config.package.version = revision.version.clone();
+            let entry = entry.ok_or_else(|| HutError::PackageNotFound(name.to_owned()))?;
             config.package.includes = entry.includes.clone();
             config.package.description = Some(entry.description.clone());
             config
@@ -344,7 +389,7 @@ impl Selection {
             resolved: repo.to_owned(),
             dependencies: BTreeMap::new(),
         };
-        Ok(Self::new(pin, path, package, Some(entry.clone())))
+        Ok(Self::new(pin, path, package, entry.cloned()))
     }
 
     fn configured_includes(&self) -> impl Iterator<Item = &String> {
@@ -443,6 +488,20 @@ impl Selection {
         let mut library_paths = Vec::new();
         if script.is_some() || !libraries.is_empty() {
             let (cc, cxx) = crate::builder::compiler_drivers(preference)?;
+            let build = self
+                .path
+                .join("hut.toml")
+                .is_file()
+                .then_some(&self.package.build);
+            let compiler = fetcher::ArchiveCompiler {
+                includes: &include_paths,
+                defines: &defines,
+                cflags: &cflags,
+                drivers: (&cc, &cxx),
+                build,
+            };
+            let environment_headers =
+                compiler.environment_headers(libraries.iter().flat_map(|(_, sources)| sources))?;
             let source_integrity = if is_link {
                 fetcher::hash_directory(&self.path)?
             } else {
@@ -462,8 +521,10 @@ impl Selection {
                     crate::builder::tool_state(crate::builder::detect_ar()),
                 ),
                 crate::builder::compile_environment()?,
+                environment_headers,
                 script,
                 &libraries,
+                build.map(|build| (build.standard_flag(false), build.standard_flag(true))),
                 &cflags,
                 &defines,
                 include_integrities,
@@ -483,15 +544,7 @@ impl Selection {
                     )?;
                 } else {
                     for (library, sources) in &libraries {
-                        fetcher::compile_archive(
-                            library,
-                            sources,
-                            &include_paths,
-                            &defines,
-                            &cflags,
-                            (&cc, &cxx),
-                            stage.path(),
-                        )?;
+                        compiler.compile(&self.archive_name(library), sources, stage.path())?;
                     }
                 }
                 if let Err(e) = std::fs::rename(stage.path(), &path) {
@@ -534,7 +587,13 @@ impl Selection {
                     libs.dedup();
                 }
             } else if libs.is_empty() {
-                libs.extend(libraries.into_iter().map(|(name, _)| name));
+                libs.extend(libraries.iter().map(|(name, _)| self.archive_name(name)));
+            } else {
+                for lib in &mut libs {
+                    if libraries.iter().any(|(name, _)| name == lib) {
+                        *lib = self.archive_name(lib);
+                    }
+                }
             }
         } else if !libs.is_empty() && !is_link {
             let build_path = self.path.join("build");
@@ -604,6 +663,15 @@ impl Selection {
             .unwrap_or(&self.pin.name)
             .to_owned()
     }
+
+    fn archive_name(&self, library: &str) -> String {
+        if self.pin.name.contains('/') {
+            let scope = hex::encode(self.pin.name.as_bytes());
+            format!("{library}-{scope}")
+        } else {
+            library.to_owned()
+        }
+    }
 }
 
 pub struct DependencyUpdate {
@@ -619,51 +687,49 @@ pub fn outdated_dependencies(
     index: &PackagesIndex,
     cache: &Path,
 ) -> HutResult<Vec<DependencyUpdate>> {
-    let mut requirements = Requirements::new();
-    add_requirements(
-        &mut requirements,
-        &config.package.name,
-        config
-            .dependencies
-            .iter()
-            .chain(&config.build_dependencies)
-            .chain(&config.test_dependencies),
-    )?;
-    let direct = requirements.keys().cloned().collect::<Vec<_>>();
-    for pin in lock.packages.values() {
-        add_requirements(&mut requirements, &pin.name, pin.dependencies.iter())?;
-    }
+    let direct = config
+        .dependencies
+        .keys()
+        .chain(config.build_dependencies.keys())
+        .chain(config.test_dependencies.keys())
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let mut resolver = Resolver {
+        lockfile: lock,
+        index,
+        cache_dir: cache,
+        refs: BTreeMap::new(),
+        unlocked: None,
+    };
     let mut updates = Vec::new();
     for name in direct {
-        if fetcher::linked_package_path(cache, &name)?.is_some() {
+        if fetcher::linked_package_path(cache, name)?.is_some() {
             continue;
         }
-        let repo = index.repo_url(&name)?;
-        let constraints = &requirements[&name];
-        let available = RemoteRefs::load(&repo)?
-            .candidates(&semver_requirements(constraints))
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                HutError::VersionNotFound(name.clone(), describe_requirements(constraints))
-            })?;
-        let current = lock.get(&name).filter(|pin| !pin.is_link());
+        let current = lock.get(name).filter(|pin| !pin.is_link());
+        if current.is_some() && index.find(name).is_none() {
+            continue;
+        }
+        resolver.unlocked = Some(name);
+        let selected = match resolver.select_graph(config) {
+            Ok(selected) => selected,
+            Err(SelectionError::Conflict(_)) if current.is_some() => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let available = &selected[name].pin;
         let revision_changed = current.is_some_and(|pin| {
-            lock.version >= 2 && pin.version == available.version && pin.source != available.commit
+            lock.version >= 2 && pin.version == available.version && pin.source != available.source
         });
         let newer = current.is_none_or(|pin| {
-            if !matches_requirements(&pin.version, constraints) {
-                return true;
-            }
             let current = Version::parse(&strip_tag_prefix(&pin.version)).ok();
             let upstream = Version::parse(&strip_tag_prefix(&available.version)).ok();
             upstream > current
         });
         if newer || revision_changed {
             updates.push(DependencyUpdate {
-                name,
+                name: name.to_owned(),
                 current: current.map(|pin| pin.version.clone()),
-                available: available.version,
+                available: available.version.clone(),
                 revision_changed,
             });
         }

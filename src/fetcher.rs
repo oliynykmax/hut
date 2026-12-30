@@ -10,7 +10,7 @@ use walkdir::WalkDir;
 use crate::config::HutConfig;
 use crate::error::{HutError, HutResult};
 use crate::lockfile::LockedPackage;
-use crate::package::Package;
+use crate::package::{BuildConfig, Package};
 
 pub fn default_cache_dir() -> PathBuf {
     dirs::cache_dir()
@@ -563,15 +563,14 @@ pub fn auto_build_package_source(
         .iter()
         .map(|inc| pkg_path.join(inc))
         .collect::<Vec<_>>();
-    compile_archive(
-        name,
-        &sources,
-        &includes,
+    ArchiveCompiler {
+        includes: &includes,
         defines,
         cflags,
-        ("cc", "c++"),
-        pkg_path,
-    )?;
+        drivers: ("cc", "c++"),
+        build: None,
+    }
+    .compile(name.rsplit('/').next().unwrap_or(name), &sources, pkg_path)?;
     Ok(vec![pkg_path.to_owned()])
 }
 
@@ -590,55 +589,147 @@ pub(crate) fn expand_sources(
     Ok(sources)
 }
 
-pub(crate) fn compile_archive(
-    name: &str,
-    sources: &[PathBuf],
-    includes: &[PathBuf],
-    defines: &[String],
-    cflags: &[String],
-    (cc, cxx): (&str, &str),
-    dest: &Path,
-) -> HutResult<()> {
-    let lib_name = format!("lib{}.a", name.rsplit('/').next().unwrap_or(name));
-    let work_dir = tempfile::tempdir_in(dest)?;
-    let mut object_files = Vec::new();
-    for (index, source) in sources.iter().enumerate() {
-        let object = work_dir.path().join(format!("{index}.o"));
-        let compiler = if crate::builder::is_cpp_file(source) {
-            cxx
+pub(crate) struct ArchiveCompiler<'a> {
+    pub includes: &'a [PathBuf],
+    pub defines: &'a [String],
+    pub cflags: &'a [String],
+    pub drivers: (&'a str, &'a str),
+    pub build: Option<&'a BuildConfig>,
+}
+
+impl ArchiveCompiler<'_> {
+    fn command(&self, source: &Path) -> Command {
+        let is_cpp = crate::builder::is_cpp_file(source);
+        let mut command = Command::new(if is_cpp {
+            self.drivers.1
         } else {
-            cc
-        };
-        let output = Command::new(compiler)
-            .args(["-c", "-fPIC"])
-            .args(includes.iter().map(|path| format!("-I{}", path.display())))
-            .args(defines.iter().map(|define| format!("-D{define}")))
-            .args(cflags)
-            .arg(source)
-            .arg("-o")
-            .arg(&object)
+            self.drivers.0
+        });
+        command
+            .arg("-fPIC")
+            .args(
+                self.includes
+                    .iter()
+                    .map(|path| format!("-I{}", path.display())),
+            )
+            .args(self.defines.iter().map(|define| format!("-D{define}")));
+        if let Some(build) = self.build
+            && let Some(standard) = build.standard_flag(is_cpp)
+        {
+            command.arg(standard);
+        }
+        command.args(self.cflags).arg(source);
+        command
+    }
+
+    pub(crate) fn environment_headers<'a>(
+        &self,
+        sources: impl Iterator<Item = &'a PathBuf>,
+    ) -> HutResult<Option<String>> {
+        if ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"]
+            .iter()
+            .all(|variable| std::env::var_os(variable).is_none())
+        {
+            return Ok(None);
+        }
+        let mut paths = BTreeSet::new();
+        for source in sources {
+            let output = self.command(source).args(["-M", "-MT", "hut"]).output()?;
+            if !output.status.success() {
+                return Err(HutError::Build(format!(
+                    "Dependency scan of {} failed:\n{}",
+                    source.display(),
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+            paths.extend(dependency_paths(&output.stdout).ok_or_else(|| {
+                HutError::Build(format!("Invalid dependency list for {}", source.display()))
+            })?);
+        }
+        let mut hasher = Sha256::new();
+        for path in paths {
+            hash_field(&mut hasher, path.as_os_str().as_encoded_bytes());
+            hash_field(&mut hasher, &std::fs::read(path)?);
+        }
+        Ok(Some(hex::encode(hasher.finalize())))
+    }
+
+    pub(crate) fn compile(&self, name: &str, sources: &[PathBuf], dest: &Path) -> HutResult<()> {
+        let lib_name = format!("lib{name}.a");
+        let work_dir = tempfile::tempdir_in(dest)?;
+        let mut object_files = Vec::new();
+        for (index, source) in sources.iter().enumerate() {
+            let object = work_dir.path().join(format!("{index}.o"));
+            let output = self
+                .command(source)
+                .args(["-c", "-o"])
+                .arg(&object)
+                .output()?;
+            if !output.status.success() {
+                return Err(HutError::Build(format!(
+                    "Compilation of {} for {name} failed:\n{}",
+                    source.display(),
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+            object_files.push(object);
+        }
+        let archive = work_dir.path().join(&lib_name);
+        let output = Command::new(crate::builder::detect_ar())
+            .arg("rcs")
+            .arg(&archive)
+            .args(object_files)
             .output()?;
         if !output.status.success() {
             return Err(HutError::Build(format!(
-                "Compilation of {} for {name} failed:\n{}",
-                source.display(),
+                "Archiving {name} failed:\n{}",
                 String::from_utf8_lossy(&output.stderr)
             )));
         }
-        object_files.push(object);
+        std::fs::rename(archive, dest.join(lib_name))?;
+        Ok(())
     }
-    let archive = work_dir.path().join(&lib_name);
-    let output = Command::new(crate::builder::detect_ar())
-        .arg("rcs")
-        .arg(&archive)
-        .args(object_files)
-        .output()?;
-    if !output.status.success() {
-        return Err(HutError::Build(format!(
-            "Archiving {name} failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
+}
+
+fn dependency_paths(output: &[u8]) -> Option<Vec<PathBuf>> {
+    let mut bytes = output.strip_prefix(b"hut:")?.iter().copied().peekable();
+    let mut paths = Vec::new();
+    let mut word = Vec::new();
+    while let Some(byte) = bytes.next() {
+        match (byte, bytes.peek()) {
+            (b'\\', Some(b'\n')) => {
+                bytes.next();
+            }
+            (b'\\', Some(b'\r')) => {
+                bytes.next();
+                if bytes.next() != Some(b'\n') {
+                    return None;
+                }
+            }
+            (b'\\', Some(b' ' | b'\t' | b'#' | b':' | b'\\')) | (b'$', Some(b'$')) => {
+                word.push(bytes.next()?);
+            }
+            (b'\n' | b'\r' | b'#', _) => break,
+            (b' ' | b'\t', _) if !word.is_empty() => {
+                paths.push(dependency_path(std::mem::take(&mut word))?);
+            }
+            (b' ' | b'\t', _) => (),
+            _ => word.push(byte),
+        }
     }
-    std::fs::rename(archive, dest.join(lib_name))?;
-    Ok(())
+    if !word.is_empty() {
+        paths.push(dependency_path(word)?);
+    }
+    (!paths.is_empty()).then_some(paths)
+}
+
+#[cfg(unix)]
+fn dependency_path(bytes: Vec<u8>) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    Some(std::ffi::OsString::from_vec(bytes).into())
+}
+
+#[cfg(not(unix))]
+fn dependency_path(bytes: Vec<u8>) -> Option<PathBuf> {
+    String::from_utf8(bytes).ok().map(PathBuf::from)
 }

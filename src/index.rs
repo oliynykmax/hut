@@ -1,4 +1,4 @@
-//! Local package index — maps package names to GitHub repos + build recipes.
+//! Local package index — maps package names to Git repositories and build recipes.
 //! The default index is COMPILED INTO the binary (packages.toml baked in).
 //! Users can extend it at ~/.config/hut/packages.toml — that file takes
 //! precedence over the built-in index.
@@ -13,7 +13,7 @@ use crate::error::{HutError, HutResult};
 /// Entry for a single package in the index.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct PackageEntry {
-    /// GitHub repo: "owner/repo"
+    /// Full Git URL or GitHub shorthand "owner/repo".
     pub repo: String,
     /// Human-readable description
     #[serde(default)]
@@ -113,12 +113,16 @@ impl PackagesIndex {
             .collect()
     }
 
-    /// Get the GitHub repo URL for a package.
+    /// Get the Git URL for a package.
     pub fn repo_url(&self, name: &str) -> HutResult<String> {
         let entry = self
             .find(name)
             .ok_or_else(|| HutError::PackageNotFound(name.to_string()))?;
-        Ok(format!("https://github.com/{}.git", entry.repo))
+        if entry.repo.contains("://") || entry.repo.starts_with("git@") {
+            Ok(entry.repo.clone())
+        } else {
+            Ok(format!("https://github.com/{}.git", entry.repo))
+        }
     }
 
     /// Reseed ~/.config/hut/packages.toml with new entries from the built-in
@@ -177,6 +181,21 @@ fn merge_index(original: &str) -> HutResult<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_git_urls_are_preserved() {
+        for repo in [
+            "file:///local/repo",
+            "https://git.example/repo",
+            "http://git.example/repo",
+            "ssh://git@git.example/repo",
+            "git://git.example/repo",
+            "git@git.example:owner/repo",
+        ] {
+            let index = test_index(vec![("demo", test_entry(repo))]);
+            assert_eq!(index.repo_url("demo").unwrap(), repo);
+        }
+    }
 
     #[test]
     fn reseeding_keeps_custom_entries_and_complete_build_recipes() {
