@@ -1,5 +1,6 @@
 // ── cmd_create ──────────────────────────────────────────────────────────────
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 
@@ -46,6 +47,26 @@ pub fn cmd_create(template: &str) -> HutResult<()> {
     let conflict =
         |name| HutError::Other(format!("Cannot create '{name}' because it already exists."));
 
+    let parents: BTreeSet<_> = files
+        .clone()
+        .filter_map(|(name, _)| std::path::Path::new(name).parent())
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(|path| cwd.join(path))
+        .collect();
+    for path in &parents {
+        match fs::symlink_metadata(path) {
+            Ok(_) if path.is_dir() => {}
+            Ok(_) => {
+                return Err(HutError::Other(format!(
+                    "Cannot create files in '{}': expected a directory.",
+                    path.display()
+                )));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
     for (name, _) in files.clone() {
         match fs::symlink_metadata(cwd.join(name)) {
             Ok(_) => return Err(conflict(name)),
@@ -54,17 +75,42 @@ pub fn cmd_create(template: &str) -> HutResult<()> {
         }
     }
 
-    for (name, content) in files {
-        let path = cwd.join(name);
-        fs::create_dir_all(path.parent().unwrap())?;
-        let mut file = File::create_new(path).map_err(|error| {
-            if error.kind() == ErrorKind::AlreadyExists {
-                conflict(name)
-            } else {
-                error.into()
+    let mut created_dirs = Vec::new();
+    let mut created_files = Vec::new();
+    let result = (|| -> HutResult<()> {
+        for path in parents {
+            match fs::create_dir(&path) {
+                Ok(()) => created_dirs.push(path),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists && path.is_dir() => {}
+                Err(error) => return Err(error.into()),
             }
-        })?;
-        file.write_all(content.as_bytes())?;
+        }
+        for (name, content) in files.clone() {
+            let path = cwd.join(name);
+            let mut file = File::create_new(&path).map_err(|error| {
+                if error.kind() == ErrorKind::AlreadyExists {
+                    conflict(name)
+                } else {
+                    error.into()
+                }
+            })?;
+            created_files.push(path);
+            file.write_all(content.as_bytes())?;
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        for path in created_files.into_iter().rev() {
+            let _ = fs::remove_file(path);
+        }
+        for path in created_dirs.into_iter().rev() {
+            let _ = fs::remove_dir(path);
+        }
+        return Err(error);
+    }
+
+    for (name, _) in files {
         println!("{} {name}", "Created".green().bold());
     }
 

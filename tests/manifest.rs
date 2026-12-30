@@ -56,12 +56,75 @@ fn setting_compiler_adds_only_that_setting() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hut.toml");
     fs::write(&path, "[package]\nname = 'demo'\nversion = '1'\n").unwrap();
-    let mut config = HutConfig::load(&path).unwrap();
-    config.build.compiler = "gcc".into();
-    config.save(&path).unwrap();
+    HutConfig::save_compiler(&path, "/some/tools/clang-21").unwrap();
     let saved = fs::read_to_string(&path).unwrap();
-    assert!(saved.ends_with("[build]\ncompiler = \"gcc\"\n"), "{saved}");
+    assert!(
+        saved.ends_with("[build]\ncompiler = \"/some/tools/clang-21\"\n"),
+        "{saved}"
+    );
     assert!(!saved.contains("dependencies"));
+}
+
+#[test]
+#[cfg(unix)]
+fn build_preserves_manifest_edits_made_while_compiling() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = root.join("hut.toml");
+    let original =
+        "[package]\nname = 'demo'\nversion = '1'\n[build]\n'compiler'  = 'auto' # preferred\n";
+    let edited = format!("{original}\n[workspace]\nmembers = ['member'] # local workspace\n");
+    fs::write(&manifest, original).unwrap();
+    fs::write(root.join("edited.toml"), &edited).unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+    let tools = root.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let wrapper = tools.join("gcc");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = -c ]; then cp edited.toml hut.toml; break; fi\ndone\nexec \"$REAL_GCC\" \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let gcc = std::env::split_paths(&path)
+        .map(|dir| dir.join("gcc"))
+        .find(|path| path.is_file())
+        .unwrap();
+    let wrapped_path =
+        std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&path))).unwrap();
+    let build = Command::new(env!("CARGO_BIN_EXE_hut"))
+        .current_dir(root)
+        .env("PATH", wrapped_path)
+        .env("REAL_GCC", gcc)
+        .args(["build", "--compiler", "gcc"])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    assert_eq!(
+        fs::read_to_string(&manifest).unwrap(),
+        edited.replace("'auto'", "\"gcc\"")
+    );
+}
+
+#[test]
+fn workspace_add_rejects_regular_files_without_changing_the_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = root.join("hut.toml");
+    let original = "[package]\nname = 'demo'\nversion = '1'\n";
+    fs::write(&manifest, original).unwrap();
+    fs::write(root.join("notes.txt"), "not a member").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_hut"))
+        .current_dir(root)
+        .args(["workspace", "add", "notes.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), original);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 // ── cmd_fmt, cmd_lint, cmd_clean ──────────────────────────────────────────────────────────
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -10,9 +10,11 @@ use walkdir::WalkDir;
 use hut::builder;
 use hut::config::HutConfig;
 use hut::error::{HutError, HutResult};
-use hut::targets::project_targets;
+use hut::targets::{project_targets, test_targets};
 
-use crate::commands::{command_exists, find_project_root};
+use crate::commands::find_project_root;
+
+use super::helpers::find_command;
 
 fn project_root_and_config() -> HutResult<(PathBuf, HutConfig)> {
     let cwd = std::env::current_dir()?;
@@ -31,6 +33,18 @@ fn project_root_and_config() -> HutResult<(PathBuf, HutConfig)> {
     Ok((cwd, HutConfig::default_template(&name)))
 }
 
+fn source_configs(config: &HutConfig, root: &Path) -> HutResult<Vec<HutConfig>> {
+    Ok(project_targets(config)?
+        .into_iter()
+        .map(|target| target.config_for(config))
+        .chain(
+            test_targets(config, root)?
+                .into_iter()
+                .map(|test| test.config_for(config)),
+        )
+        .collect())
+}
+
 fn formatting_files(project_root: &Path, config: &HutConfig) -> HutResult<BTreeSet<PathBuf>> {
     let project_root = project_root.canonicalize()?;
     let generated = ["target", ".hut", ".git"].map(|dir| project_root.join(dir));
@@ -38,29 +52,54 @@ fn formatting_files(project_root: &Path, config: &HutConfig) -> HutResult<BTreeS
         path.starts_with(&project_root) && !generated.iter().any(|dir| path.starts_with(dir))
     };
 
-    let mut candidates = Vec::new();
-    for target in project_targets(config)? {
-        candidates.extend(builder::collect_sources(
-            &target.config_for(config),
-            &project_root,
-        )?);
-    }
-
-    let include_dirs: BTreeSet<_> = ["include", "src"]
+    let configs = source_configs(config, &project_root)?;
+    let directories = ["include", "src"]
         .into_iter()
         .chain(config.build.include_dirs.iter().map(String::as_str))
         .chain(config.package.includes.iter().map(String::as_str))
+        .chain(
+            configs
+                .iter()
+                .flat_map(|config| {
+                    if config.build.sources.is_empty() {
+                        &config.package.sources
+                    } else {
+                        &config.build.sources
+                    }
+                })
+                .map(String::as_str),
+        )
         .map(|dir| project_root.join(dir))
-        .collect();
-    for dir in include_dirs {
-        if !dir.is_dir() {
-            continue;
-        }
+        .filter(|dir| dir.is_dir());
+    let mut header_dirs = BTreeMap::new();
+    for dir in directories {
         let dir = dir.canonicalize()?;
-        if !is_project_file(&dir) {
-            continue;
+        if is_project_file(&dir) {
+            header_dirs.insert(dir, usize::MAX);
         }
+    }
+
+    let mut files = BTreeSet::new();
+    for config in configs {
+        for path in builder::collect_sources(&config, &project_root)? {
+            let path = path.canonicalize()?;
+            if !is_project_file(&path) {
+                continue;
+            }
+            if let Some(parent) = path.parent()
+                && !parent
+                    .ancestors()
+                    .any(|dir| header_dirs.get(dir) == Some(&usize::MAX))
+            {
+                header_dirs.entry(parent.to_owned()).or_insert(1);
+            }
+            files.insert(path);
+        }
+    }
+
+    for (dir, depth) in header_dirs {
         for entry in WalkDir::new(dir)
+            .max_depth(depth)
             .into_iter()
             .filter_entry(|entry| is_project_file(entry.path()))
         {
@@ -72,27 +111,22 @@ fn formatting_files(project_root: &Path, config: &HutConfig) -> HutResult<BTreeS
                 Some("h" | "H" | "hh" | "hpp" | "hxx" | "h++")
             ) && path.is_file()
             {
-                candidates.push(entry.into_path());
+                let path = path.canonicalize()?;
+                if is_project_file(&path) {
+                    files.insert(path);
+                }
             }
-        }
-    }
-
-    let mut files = BTreeSet::new();
-    for path in candidates {
-        let path = path.canonicalize()?;
-        if is_project_file(&path) {
-            files.insert(path);
         }
     }
     Ok(files)
 }
 
 pub fn cmd_fmt(check: bool) -> HutResult<()> {
-    if !command_exists("clang-format") {
+    let Some(formatter) = find_command("clang-format") else {
         return Err(HutError::Other(
             "clang-format not found. Install it:\n  • Ubuntu/Debian:  sudo apt install clang-format\n  • macOS:          brew install clang-format\n  • Arch:           sudo pacman -S clang".into(),
         ));
-    }
+    };
 
     let (project_root, config) = project_root_and_config()?;
     let files = formatting_files(&project_root, &config)?;
@@ -112,10 +146,7 @@ pub fn cmd_fmt(check: bool) -> HutResult<()> {
         if !check {
             println!("{} {}", "fmt".green(), file.display());
         }
-        let status = Command::new("clang-format")
-            .args(flags)
-            .arg(file)
-            .status()?;
+        let status = Command::new(&formatter).args(flags).arg(file).status()?;
         if !status.success() {
             eprintln!("  {} {}", "✗".red(), file.display());
             failed += 1;
@@ -142,14 +173,13 @@ pub fn cmd_fmt(check: bool) -> HutResult<()> {
 
 pub fn cmd_lint() -> HutResult<()> {
     let (root, config) = project_root_and_config()?;
-    let targets = project_targets(&config)?;
+    let configs = source_configs(&config, &root)?;
     let deps = super::build::resolve_project_dependencies(&config)?;
     let (cc, cxx) = builder::compiler_drivers(&config.build.compiler)?;
-    let tidy = command_exists("clang-tidy");
+    let tidy = find_command("clang-tidy");
     let mut checked = 0;
     let mut failed = 0;
-    for target in targets {
-        let config = target.config_for(&config);
+    for config in configs {
         let includes = builder::project_includes(&config, &deps, &root);
         for src in builder::collect_sources(&config, &root)? {
             let flags = hut::flags::collect_flags(
@@ -160,8 +190,8 @@ pub fn cmd_lint() -> HutResult<()> {
                 &src,
                 false,
             );
-            let mut cmd = if tidy {
-                let mut cmd = Command::new("clang-tidy");
+            let mut cmd = if let Some(tidy) = &tidy {
+                let mut cmd = Command::new(tidy);
                 cmd.arg("--allow-no-checks").arg(&src).arg("--");
                 cmd
             } else {

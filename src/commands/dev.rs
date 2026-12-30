@@ -46,6 +46,7 @@ fn watched_files(root: &Path) -> BTreeMap<PathBuf, SystemTime> {
     let cache = cache_dir();
     let mut files = BTreeMap::new();
     let mut seen = BTreeSet::new();
+    let mut include_dirs = BTreeSet::new();
     let mut pending = vec![root.to_owned()];
     let mut names = BTreeSet::new();
     if let Ok(lock) = hut::Lockfile::load(&root.join("hut.lock")) {
@@ -57,6 +58,15 @@ fn watched_files(root: &Path) -> BTreeMap<PathBuf, SystemTime> {
         }
         files.extend(source_files(&dir));
         if let Ok(config) = HutConfig::load(&dir.join("hut.toml")) {
+            include_dirs.extend(
+                config
+                    .build
+                    .include_dirs
+                    .iter()
+                    .chain(&config.package.includes)
+                    .filter_map(|path| dir.join(path).canonicalize().ok())
+                    .filter(|path| path.is_dir() && !path.starts_with(&dir)),
+            );
             names.extend(config.dependencies.into_keys());
             names.extend(config.build_dependencies.into_keys());
             if dir == root {
@@ -68,6 +78,9 @@ fn watched_files(root: &Path) -> BTreeMap<PathBuf, SystemTime> {
                 pending.push(path);
             }
         }
+    }
+    for dir in include_dirs.difference(&seen) {
+        files.extend(source_files(dir));
     }
     files
 }

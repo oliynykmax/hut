@@ -31,20 +31,44 @@ pub fn available_compilers() -> Vec<String> {
     hut::builder::NAMED_COMPILERS
         .iter()
         .copied()
-        .filter(|cc| command_exists(cc))
+        .filter(|cc| super::command_exists(cc))
         .map(str::to_owned)
         .collect()
 }
 
 /// Check if a command exists in PATH
 pub fn command_exists(cmd: &str) -> bool {
-    std::process::Command::new("which")
-        .arg(cmd)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    find_command(cmd).is_some()
+}
+
+pub(super) fn find_command(cmd: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+
+    std::env::split_paths(&path).find_map(|dir| {
+        let candidate = dir.join(cmd);
+        #[cfg(windows)]
+        let candidate = extensions
+            .split(';')
+            .filter_map(|ext| ext.strip_prefix('.'))
+            .map(|ext| candidate.with_extension(ext))
+            .find(|path| path.is_file())?;
+        #[cfg(not(windows))]
+        let metadata = candidate.metadata().ok()?;
+        #[cfg(not(windows))]
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return None;
+            }
+        }
+        std::path::absolute(candidate).ok()
+    })
 }
 
 // ── Miscellaneous ────────────────────────────────────────────────────────
@@ -64,7 +88,7 @@ pub fn find_project_root() -> HutResult<PathBuf> {
 
 // ── Embedded source templates ────────────────────────────────────────────
 
-pub const HELLO_WORLD_C: &str = "#include <stdio.h>\n\nint main() {\n    printf(\"Hello from {NAME}!\\n\");\n    return 0;\n}\n";
+pub const HELLO_WORLD_C: &str = "#include <stdio.h>\n\nint main() {\n    printf(\"%s\\n\", \"Hello from {NAME}!\");\n    return 0;\n}\n";
 
 pub const HELLO_WORLD_CPP: &str = "#include <iostream>\n\nint main() {\n    std::cout << \"Hello from {NAME}!\" << std::endl;\n    return 0;\n}\n";
 

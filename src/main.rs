@@ -16,6 +16,7 @@ mod commands;
 
 use clap::Parser;
 use colored::Colorize;
+use hut::HutError;
 
 use cli::{Cli, Commands};
 use commands::{
@@ -27,7 +28,11 @@ use commands::{
 fn main() {
     if let Err(e) = run(Cli::parse().command) {
         eprintln!("{} {}", "error:".red().bold(), e);
-        std::process::exit(1);
+        let code = match e {
+            HutError::ChildExit { status, .. } => status.code().unwrap_or(1),
+            _ => 1,
+        };
+        std::process::exit(code);
     }
 }
 

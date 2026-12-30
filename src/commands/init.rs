@@ -102,7 +102,7 @@ pub fn cmd_init(name: Option<String>) -> HutResult<()> {
         let source_path = src_dir.join(format!("main.{source_ext}"));
         match File::create_new(source_path) {
             Ok(mut file) => {
-                let source = template.replace("{NAME}", &project_name);
+                let source = template.replace("{NAME}", &escape_string_literal(&project_name));
                 file.write_all(source.as_bytes())?;
                 println!(
                     "{} src/main.{source_ext} (hello world)",
@@ -143,4 +143,22 @@ pub fn cmd_init(name: Option<String>) -> HutResult<()> {
     println!("  hut build");
     println!("  hut run");
     Ok(())
+}
+
+fn escape_string_literal(name: &str) -> String {
+    let mut escaped = String::new();
+    for byte in name.bytes() {
+        match byte {
+            b'"' | b'\\' | b'?' => {
+                escaped.push('\\');
+                escaped.push(char::from(byte));
+            }
+            b' '..=b'~' => escaped.push(char::from(byte)),
+            _ => {
+                use std::fmt::Write as _;
+                write!(escaped, "\\{byte:03o}").unwrap();
+            }
+        }
+    }
+    escaped
 }
