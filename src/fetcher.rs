@@ -600,7 +600,7 @@ pub(crate) struct ArchiveCompiler<'a> {
 impl ArchiveCompiler<'_> {
     fn command(&self, source: &Path) -> Command {
         let is_cpp = crate::builder::is_cpp_file(source);
-        let mut command = Command::new(if is_cpp {
+        let mut command = crate::builder::driver_command(if is_cpp {
             self.drivers.1
         } else {
             self.drivers.0

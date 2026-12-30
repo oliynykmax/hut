@@ -1502,7 +1502,8 @@ printf '%s\n' "${0##*/}" > "$output"
         let ftlc = bin.join("ftlc");
         assert_success(&build(Some(&ftlc)), "FTLC dependency build selected by CC");
         let calls = take_invocations(root);
-        assert!(calls.iter().any(|call| call.starts_with("ftlc -c ")
+        assert!(calls.iter().any(|call| call.starts_with("ftlc ")
+            && call.contains(" -c ")
             && call.contains("/argparse.c ")), "{calls:?}");
         let other = linked_archive(&calls);
         assert_ne!(native, other);

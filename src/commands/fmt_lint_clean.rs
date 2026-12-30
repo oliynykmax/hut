@@ -52,7 +52,36 @@ fn formatting_files(project_root: &Path, config: &HutConfig) -> HutResult<BTreeS
         path.starts_with(&project_root) && !generated.iter().any(|dir| path.starts_with(dir))
     };
 
-    let configs = source_configs(config, &project_root)?;
+    let mut configs: Vec<_> = project_targets(config)?
+        .into_iter()
+        .map(|target| target.config_for(config))
+        .collect();
+    let mut files = BTreeSet::new();
+    if !config.tests.is_empty() {
+        for test in &config.tests {
+            let mut test_config = config.clone();
+            test_config.build.sources = test.sources.clone();
+            configs.push(test_config);
+        }
+    } else {
+        let tests_dir = project_root.join("tests");
+        if tests_dir.is_dir() {
+            for entry in WalkDir::new(&tests_dir)
+                .into_iter()
+                .filter_entry(|entry| is_project_file(entry.path()))
+            {
+                let entry = entry
+                    .map_err(|error| HutError::Other(format!("Cannot scan tests: {error}")))?;
+                if entry.path().is_file() && builder::is_source_file(entry.path()) {
+                    let path = entry.path().canonicalize()?;
+                    if is_project_file(&path) {
+                        files.insert(path);
+                    }
+                }
+            }
+        }
+    }
+
     let directories = ["include", "src"]
         .into_iter()
         .chain(config.build.include_dirs.iter().map(String::as_str))
@@ -79,21 +108,22 @@ fn formatting_files(project_root: &Path, config: &HutConfig) -> HutResult<BTreeS
         }
     }
 
-    let mut files = BTreeSet::new();
     for config in configs {
         for path in builder::collect_sources(&config, &project_root)? {
             let path = path.canonicalize()?;
-            if !is_project_file(&path) {
-                continue;
+            if is_project_file(&path) {
+                files.insert(path);
             }
-            if let Some(parent) = path.parent()
-                && !parent
-                    .ancestors()
-                    .any(|dir| header_dirs.get(dir) == Some(&usize::MAX))
-            {
-                header_dirs.entry(parent.to_owned()).or_insert(1);
-            }
-            files.insert(path);
+        }
+    }
+
+    for path in &files {
+        if let Some(parent) = path.parent()
+            && !parent
+                .ancestors()
+                .any(|dir| header_dirs.get(dir) == Some(&usize::MAX))
+        {
+            header_dirs.entry(parent.to_owned()).or_insert(1);
         }
     }
 
@@ -195,7 +225,7 @@ pub fn cmd_lint() -> HutResult<()> {
                 cmd.arg("--allow-no-checks").arg(&src).arg("--");
                 cmd
             } else {
-                let mut cmd = Command::new(if builder::is_cpp_file(&src) {
+                let mut cmd = builder::driver_command(if builder::is_cpp_file(&src) {
                     &cxx
                 } else {
                     &cc
