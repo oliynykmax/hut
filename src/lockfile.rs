@@ -7,13 +7,13 @@ use crate::error::{HutError, HutResult};
 pub const CURRENT_LOCK_VERSION: u32 = 2;
 
 /// hut.lock — pinned dependency versions + integrity hashes
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lockfile {
     pub version: u32,
     pub packages: BTreeMap<String, LockedPackage>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockedPackage {
     pub name: String,
     pub version: String,

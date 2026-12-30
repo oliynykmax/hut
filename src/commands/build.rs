@@ -2,9 +2,9 @@ use std::io::{BufRead, IsTerminal, Write};
 
 use colored::Colorize;
 
-use hut::builder::{NAMED_COMPILERS, build_project};
+use hut::builder::build_project;
 use hut::config::HutConfig;
-use hut::error::{HutError, HutResult};
+use hut::error::HutResult;
 use hut::lockfile::Lockfile;
 use hut::package::ResolvedDependency;
 use hut::targets::project_targets;
@@ -14,16 +14,12 @@ use crate::commands::{available_compilers, cache_dir, lockfile_path};
 pub fn cmd_build(release: bool, compiler_override: Option<&str>) -> HutResult<()> {
     let (mut config, config_path) = HutConfig::find()?;
     if let Some(compiler) = compiler_override {
-        config.build.compiler = match compiler {
-            "auto" => select_automatic_compiler(),
-            named if NAMED_COMPILERS.contains(&named) => named.to_owned(),
-            _ => {
-                return Err(HutError::Config(format!(
-                    "Unsupported compiler '{compiler}'. Use auto, {}.",
-                    NAMED_COMPILERS.join(", ")
-                )));
-            }
+        config.build.compiler = if compiler == "auto" {
+            select_automatic_compiler()
+        } else {
+            compiler.to_owned()
         };
+        hut::builder::compiler_drivers(&config.build.compiler)?;
     }
 
     build_targets(&config, release)?;
@@ -41,6 +37,13 @@ pub fn cmd_build(release: bool, compiler_override: Option<&str>) -> HutResult<()
 }
 
 fn select_automatic_compiler() -> String {
+    if !std::io::stdin().is_terminal()
+        && ["CC", "CXX"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some())
+    {
+        return "auto".into();
+    }
     let available = available_compilers();
     if available.len() <= 1 || !std::io::stdin().is_terminal() {
         return available
@@ -91,5 +94,10 @@ pub(super) fn resolve_project_dependencies(
     }
 
     let index = hut::index::PackagesIndex::load_builtin()?;
-    hut::resolver::resolve_dependencies(config, &lockfile, &index, &cache_dir())
+    let (resolved, updated) =
+        hut::resolver::resolve_and_lock_dependencies(config, &lockfile, &index, &cache_dir())?;
+    if updated != lockfile {
+        updated.save(&lockfile_path())?;
+    }
+    Ok(resolved)
 }

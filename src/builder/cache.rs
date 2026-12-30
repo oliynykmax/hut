@@ -13,7 +13,7 @@ use crate::error::HutResult;
 use super::{Object, compiler_path};
 
 #[derive(Serialize)]
-pub(super) struct FileState {
+pub(crate) struct FileState {
     path: Vec<u8>,
     resolved: Option<Vec<u8>>,
     metadata: Option<(SystemTime, u64)>,
@@ -32,7 +32,7 @@ pub(super) fn file_state(path: &Path) -> FileState {
     }
 }
 
-pub(super) fn tool_state(command: &str) -> (&str, Option<FileState>) {
+pub(crate) fn tool_state(command: &str) -> (&str, Option<FileState>) {
     (command, compiler_path(command).as_deref().map(file_state))
 }
 

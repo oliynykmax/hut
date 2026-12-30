@@ -17,6 +17,7 @@ use crate::include;
 use crate::package::{BuildKind, ResolvedDependency};
 
 mod cache;
+pub(crate) use cache::tool_state;
 
 pub const NAMED_COMPILERS: &[&str] = &["gcc", "clang", "ftlc"];
 
@@ -30,6 +31,13 @@ pub fn compiler_drivers(preference: &str) -> HutResult<(String, String)> {
         } else {
             HutError::NoCompiler
         });
+    }
+
+    if preference != "auto" {
+        return Err(HutError::Config(format!(
+            "Unsupported compiler '{preference}'. Use auto, {}.",
+            NAMED_COMPILERS.join(", ")
+        )));
     }
 
     let cc = compiler_from_env("CC")
@@ -52,21 +60,13 @@ fn compiler_from_env(variable: &str) -> Option<String> {
         .filter(|cmd| command_exists(cmd))
 }
 
-pub(crate) fn ftlc_driver(preference: &str) -> HutResult<Option<String>> {
-    match compiler_drivers(preference) {
-        Ok((cc, _)) if is_ftlc_driver(&cc) => Ok(Some(cc)),
-        Ok(_) | Err(HutError::NoCompiler) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 fn is_ftlc_driver(cmd: &str) -> bool {
     Path::new(cmd)
         .file_stem()
         .is_some_and(|name| name == "ftlc")
 }
 
-fn detect_ar() -> &'static str {
+pub(crate) fn detect_ar() -> &'static str {
     if command_exists("ar") || !command_exists("llvm-ar") {
         "ar"
     } else {

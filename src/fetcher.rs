@@ -216,26 +216,12 @@ fn is_git_id(commit: &str) -> bool {
     matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn source_entry(entry: &walkdir::DirEntry) -> bool {
-    let name = entry.file_name().to_str();
-    if matches!(name, Some(".git" | ".hut-cache.json" | ".hut-ftlc")) {
-        return false;
-    }
-    if entry.depth() == 1 && matches!(name, Some("build" | "target" | ".hut" | ".build")) {
-        return false;
-    }
-    !matches!(
-        entry.path().extension().and_then(|ext| ext.to_str()),
-        Some("a" | "o" | "obj" | "so" | "dylib" | "dll" | "lib")
-    )
-}
-
 fn tree_entries(path: &Path) -> impl Iterator<Item = HutResult<walkdir::DirEntry>> {
     WalkDir::new(path)
         .min_depth(1)
         .sort_by_file_name()
         .into_iter()
-        .filter_entry(source_entry)
+        .filter_entry(|entry| entry.file_name() != ".git")
         .map(|entry| entry.map_err(|e| HutError::Other(e.to_string())))
 }
 
@@ -318,7 +304,7 @@ pub(crate) fn fetch_revision(
         }
         let integrity = hash_directory(stage.path())?;
         check_integrity(name, stage.path(), &integrity, expected)?;
-        std::fs::write(stage.path().join(".hut-cache.json"), &integrity)?;
+        std::fs::write(stage.path().join(".git/hut-checksum"), &integrity)?;
         if let Err(e) = std::fs::rename(stage.path(), &path) {
             if !path.is_dir() {
                 return Err(e.into());
@@ -329,7 +315,7 @@ pub(crate) fn fetch_revision(
     }
 
     let actual = hash_directory(&path)?;
-    let cached = std::fs::read_to_string(path.join(".hut-cache.json"))?;
+    let cached = std::fs::read_to_string(path.join(".git/hut-checksum"))?;
     check_integrity(name, &path, &actual, Some(&cached))?;
     check_integrity(name, &path, &actual, expected)?;
     Ok((path, actual))
@@ -572,10 +558,10 @@ pub(crate) fn compile_archive(
     let mut object_files = Vec::new();
     for (index, source) in sources.iter().enumerate() {
         let object = work_dir.path().join(format!("{index}.o"));
-        let compiler = if source.extension().is_some_and(|ext| ext == "c") {
-            cc
-        } else {
+        let compiler = if crate::builder::is_cpp_file(source) {
             cxx
+        } else {
+            cc
         };
         let output = Command::new(compiler)
             .args(["-c", "-fPIC"])
@@ -596,7 +582,7 @@ pub(crate) fn compile_archive(
         object_files.push(object);
     }
     let archive = work_dir.path().join(&lib_name);
-    let output = Command::new("ar")
+    let output = Command::new(crate::builder::detect_ar())
         .arg("rcs")
         .arg(&archive)
         .args(object_files)

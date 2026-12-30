@@ -49,15 +49,33 @@ pub fn resolve_and_lock_dependencies(
         version: CURRENT_LOCK_VERSION,
         packages: BTreeMap::new(),
     };
-    let includes = selected
-        .values()
-        .map(|selection| (selection.pin.name.clone(), selection.include_paths()))
-        .collect::<BTreeMap<_, _>>();
+    let mut includes = BTreeMap::new();
     let mut dependencies = Vec::new();
-    for selection in selected.into_values() {
+    while !selected.is_empty() {
+        let next = selected
+            .iter()
+            .find(|(_, package)| {
+                package
+                    .pin
+                    .dependencies
+                    .keys()
+                    .all(|dep| includes.contains_key(dep))
+            })
+            .map(|(name, _)| name.clone())
+            .ok_or_else(|| {
+                HutError::Resolution(format!(
+                    "Dependency cycle among {}",
+                    selected.keys().cloned().collect::<Vec<_>>().join(", ")
+                ))
+            })?;
+        let selection = selected.remove(&next).unwrap();
         lock.insert(selection.pin.clone());
-        dependencies.push(selection.build(cache_dir, &config.build.compiler, &includes)?);
+        let built = selection.build(cache_dir, &config.build.compiler, &includes)?;
+        includes.insert(next, built.include_paths.clone());
+        dependencies.push(built);
     }
+    // Static linkers search an archive for symbols referenced by earlier inputs.
+    dependencies.reverse();
     Ok((dependencies, lock))
 }
 
@@ -134,11 +152,10 @@ impl Resolver<'_> {
     ) -> HutResult<()> {
         for (name, selection) in selected.iter() {
             if !matches_requirements(&selection.pin.version, &requirements[name]) {
-                return Err(HutError::Resolution(format!(
-                    "{name}@{} cannot satisfy {}",
-                    selection.pin.version,
-                    describe_requirements(&requirements[name])
-                )));
+                return Err(HutError::VersionNotFound(
+                    name.clone(),
+                    describe_requirements(&requirements[name]),
+                ));
             }
         }
         let Some((name, constraints)) = requirements
@@ -254,7 +271,7 @@ impl Resolver<'_> {
 fn can_try_another_version(error: &HutError) -> bool {
     matches!(
         error,
-        HutError::VersionNotFound(..) | HutError::PackageNotFound(..) | HutError::Resolution(_)
+        HutError::VersionNotFound(..) | HutError::PackageNotFound(..)
     )
 }
 
@@ -346,10 +363,12 @@ impl Selection {
         includes_by_name: &BTreeMap<String, Vec<PathBuf>>,
     ) -> HutResult<ResolvedDependency> {
         let mut include_paths = self.include_paths();
-        let mut seen = BTreeSet::from([self.pin.name.clone()]);
+        let mut seen: BTreeSet<_> = include_paths.iter().cloned().collect();
         for dependency in self.pin.dependencies.keys() {
-            if seen.insert(dependency.clone()) {
-                include_paths.extend(includes_by_name[dependency].iter().cloned());
+            for path in &includes_by_name[dependency] {
+                if seen.insert(path.clone()) {
+                    include_paths.push(path.clone());
+                }
             }
         }
         let mut cflags = self
@@ -389,7 +408,13 @@ impl Selection {
             .as_ref()
             .map(|recipe| recipe.build.as_str())
             .filter(|script| !script.is_empty())
-            .or_else(|| self.package.scripts.get("build").map(String::as_str));
+            .or_else(|| {
+                if is_link {
+                    self.package.scripts.get("build").map(String::as_str)
+                } else {
+                    None
+                }
+            });
         let libraries = if script.is_none() {
             self.libraries()
         } else {
@@ -397,13 +422,12 @@ impl Selection {
         };
         let mut library_paths = Vec::new();
         if script.is_some() || !libraries.is_empty() {
-            let (cc, cxx) = package_compilers(preference)?;
+            let (cc, cxx) = crate::builder::compiler_drivers(preference)?;
             let source_integrity = if is_link {
                 fetcher::hash_directory(&self.path)?
             } else {
                 self.pin.integrity.clone()
             };
-            // Transitive headers and the recipe also affect the resulting archive.
             let include_integrities = include_paths
                 .iter()
                 .map(|path| fetcher::hash_directory(path).map(|integrity| (path, integrity)))
@@ -412,7 +436,11 @@ impl Selection {
                 &self.pin.resolved,
                 &self.pin.source,
                 source_integrity,
-                (&cc, &cxx, executable_path(&cc), executable_path(&cxx)),
+                (
+                    crate::builder::tool_state(&cc),
+                    crate::builder::tool_state(&cxx),
+                    crate::builder::tool_state(crate::builder::detect_ar()),
+                ),
                 script,
                 &libraries,
                 &cflags,
@@ -555,30 +583,6 @@ impl Selection {
             .unwrap_or(&self.pin.name)
             .to_owned()
     }
-}
-
-fn package_compilers(preference: &str) -> HutResult<(String, String)> {
-    if let Some(driver) = crate::builder::ftlc_driver(preference)? {
-        return Ok((driver.clone(), driver));
-    }
-    let compilers = match preference {
-        "gcc" => ("gcc".to_owned(), "g++".to_owned()),
-        "clang" => ("clang".to_owned(), "clang++".to_owned()),
-        _ => (
-            std::env::var("CC").unwrap_or_else(|_| "cc".into()),
-            std::env::var("CXX").unwrap_or_else(|_| "c++".into()),
-        ),
-    };
-    Ok(compilers)
-}
-
-fn executable_path(program: &str) -> Option<String> {
-    std::process::Command::new("which")
-        .arg(program)
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 pub struct DependencyUpdate {
