@@ -24,7 +24,7 @@ pub fn resolve_dependencies(
     index: &PackagesIndex,
     _cache_dir: &Path,
 ) -> HutResult<Vec<ResolvedDependency>> {
-    let mut ctx = ResolveContext::new(lockfile, index);
+    let mut ctx = ResolveContext::new(lockfile, index, &config.build.compiler);
 
     let mut queue: Vec<(String, String)> = config
         .dependencies
@@ -63,15 +63,19 @@ fn parse_constraint(s: &str) -> Option<VersionReq> {
 struct ResolveContext<'a> {
     lockfile: &'a Lockfile,
     index: &'a PackagesIndex,
+    compiler_preference: &'a str,
+    ftlc_driver: Option<Option<String>>,
     packages: HashMap<String, ResolvedDependency>,
     resolved_names: HashSet<String>,
 }
 
 impl<'a> ResolveContext<'a> {
-    fn new(lockfile: &'a Lockfile, index: &'a PackagesIndex) -> Self {
+    fn new(lockfile: &'a Lockfile, index: &'a PackagesIndex, compiler_preference: &'a str) -> Self {
         Self {
             lockfile,
             index,
+            compiler_preference,
+            ftlc_driver: None,
             packages: HashMap::new(),
             resolved_names: HashSet::new(),
         }
@@ -99,17 +103,27 @@ impl<'a> ResolveContext<'a> {
         let pkg_path = crate::fetcher::fetch_package_source(name, &repo_url, &version)?;
 
         // Build the package: explicit build command, or auto-compile from sources.
+        let mut ftlc_lib_dir = None;
         let built_lib_dirs = if !entry.build.is_empty() {
             crate::fetcher::build_package_source(name, &pkg_path, &entry.build)?
         } else if !entry.sources.is_empty() {
-            crate::fetcher::auto_build_package_source(
+            if self.ftlc_driver.is_none() {
+                self.ftlc_driver = Some(crate::builder::ftlc_driver(self.compiler_preference)?);
+            }
+            let ftlc = self.ftlc_driver.as_ref().and_then(|driver| driver.as_deref());
+            let lib_dirs = crate::fetcher::auto_build_package_source_with_driver(
                 name,
                 &pkg_path,
                 &entry.sources,
                 &entry.includes,
                 &entry.defines,
                 &entry.cflags,
-            )?
+                ftlc,
+            )?;
+            if ftlc.is_some() {
+                ftlc_lib_dir = lib_dirs.first().cloned();
+            }
+            lib_dirs
         } else {
             Vec::new()
         };
@@ -189,14 +203,13 @@ impl<'a> ResolveContext<'a> {
             include_paths.push(pkg_path.clone());
         }
 
-        let mut library_paths: Vec<PathBuf> = {
-            let build_dir = pkg_path.join("build");
-            if build_dir.exists() {
-                vec![build_dir]
-            } else {
-                vec![pkg_path.clone()]
-            }
-        };
+        let mut library_paths: Vec<PathBuf> = ftlc_lib_dir.into_iter().collect();
+        let build_dir = pkg_path.join("build");
+        library_paths.push(if build_dir.exists() {
+            build_dir
+        } else {
+            pkg_path.clone()
+        });
         // Add directories where the build command produced .a files.
         for dir in &built_lib_dirs {
             if !library_paths.contains(dir) {

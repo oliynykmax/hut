@@ -115,7 +115,7 @@ pub struct BuildConfig {
     #[serde(default)]
     pub sanitizers: Vec<String>,
 
-    /// Compiler preference: "auto", "gcc", "clang"
+    /// Compiler preference: "auto", "gcc", "clang", "ftlc"
     #[serde(default = "default_compiler")]
     pub compiler: String,
 

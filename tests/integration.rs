@@ -1239,6 +1239,302 @@ fn test_build_with_compiler_flag() {
     );
 }
 
+#[cfg(unix)]
+mod ftlc {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_tool(dir: &Path, name: &str, script: &str) {
+        write_file(dir, name, script);
+        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    const DRIVER: &str = r#"#!/bin/sh
+printf '%s %s\n' "${0##*/}" "$*" >> "$HUT_TEST_COMPILER_LOG"
+case "$1" in
+    -fsyntax-only) exit 0 ;;
+    -c) ;;
+    *) [ "${HUT_TEST_FAIL_LINK-}" != "${0##*/}" ] || exit 1 ;;
+esac
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = -o ]; then
+        printf '%s\n' "${0##*/}" > "$2"
+        exit
+    fi
+    shift
+done
+exit 1
+"#;
+
+    fn setup(root: &Path) {
+        let bin = root.join("bin");
+        write_tool(&bin, "which", "#!/bin/sh\ncommand -v \"$1\"\n");
+        write_file(
+            root,
+            "hut.toml",
+            "[package]\nname = 'ftlc-demo'\nversion = '0.1.0'\n",
+        );
+        write_file(root, "src/main.c", "int main(void) { return 0; }\n");
+        write_file(root, "src/other.cpp", "int other() { return 0; }\n");
+    }
+
+    fn command(root: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(hut_binary());
+        cmd.args(args)
+            .current_dir(root)
+            .env("PATH", root.join("bin"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("HUT_TEST_COMPILER_LOG", root.join("compiler.log"))
+            .env_remove("CC")
+            .env_remove("CXX");
+        cmd
+    }
+
+    fn take_invocations(root: &Path) -> Vec<String> {
+        let log = root.join("compiler.log");
+        let contents = std::fs::read_to_string(&log).unwrap_or_default();
+        if log.exists() {
+            std::fs::remove_file(log).unwrap();
+        }
+        contents.lines().map(str::to_owned).collect()
+    }
+
+    fn assert_build_invocations(root: &Path, cc: &str, cxx: &str) {
+        let calls = take_invocations(root);
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls.iter().any(|call| call.starts_with(&format!("{cc} -c "))
+            && call.contains("/src/main.c ")), "{calls:?}");
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.starts_with(&format!("{cxx} -c "))
+                    && call.contains("/src/other.cpp ")),
+            "{calls:?}"
+        );
+        assert!(calls[2].starts_with(&format!("{cxx} -o ")), "{calls:?}");
+    }
+
+    #[test]
+    fn builds_both_languages_and_rebuilds_after_compiler_switch() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        setup(root);
+        let bin = root.join("bin");
+        for driver in ["gcc", "g++", "ftlc"] {
+            write_tool(&bin, driver, DRIVER);
+        }
+
+        assert_success(
+            &command(root, &["build"]).output().unwrap(),
+            "auto GCC build",
+        );
+        assert_build_invocations(root, "gcc", "g++");
+
+        let build_ftlc = ["build", "--compiler", "ftlc"];
+        assert_success(
+            &command(root, &build_ftlc).output().unwrap(),
+            "switch to FTLC",
+        );
+        assert_build_invocations(root, "ftlc", "ftlc");
+        assert_eq!(
+            std::fs::read_to_string(root.join("target/debug/ftlc-demo")).unwrap(),
+            "ftlc\n"
+        );
+
+        let cached = command(root, &["build"]).output().unwrap();
+        assert_success(&cached, "cached FTLC build");
+        assert!(take_invocations(root).is_empty());
+
+        let build_gcc = ["build", "--compiler", "gcc"];
+        let failed = command(root, &build_gcc)
+            .env("HUT_TEST_FAIL_LINK", "g++")
+            .output()
+            .unwrap();
+        assert!(!failed.status.success());
+        assert_build_invocations(root, "gcc", "g++");
+
+        assert_success(
+            &command(root, &build_ftlc).output().unwrap(),
+            "recover FTLC build",
+        );
+        assert_build_invocations(root, "ftlc", "ftlc");
+    }
+
+    #[test]
+    fn auto_finds_ftlc_and_explicit_ftlc_requires_the_driver() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        setup(root);
+        let bin = root.join("bin");
+        write_tool(&bin, "ftlc", DRIVER);
+
+        assert_success(
+            &command(root, &["build"]).output().unwrap(),
+            "auto FTLC build",
+        );
+        assert_build_invocations(root, "ftlc", "ftlc");
+
+        assert_success(
+            &command(root, &["lint"]).output().unwrap(),
+            "auto FTLC lint",
+        );
+        let calls = take_invocations(root);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.starts_with("ftlc -fsyntax-only ")),
+            "{calls:?}"
+        );
+
+        assert_success(
+            &command(root, &["build", "--compiler", "auto"])
+                .output()
+                .unwrap(),
+            "CLI auto FTLC selection",
+        );
+        assert!(
+            std::fs::read_to_string(root.join("hut.toml"))
+                .unwrap()
+                .contains("\"ftlc\"")
+        );
+        assert!(take_invocations(root).is_empty());
+
+        std::fs::remove_file(bin.join("ftlc")).unwrap();
+        write_tool(&bin, "gcc", DRIVER);
+        let missing = command(root, &["build", "--compiler", "ftlc"])
+            .output()
+            .unwrap();
+        assert!(!missing.status.success());
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("ftlc was not found in PATH"));
+        assert!(take_invocations(root).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn caches_ftlc_and_system_dependency_archives_separately() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        setup(root);
+        write_file(
+            root,
+            "hut.toml",
+            "[package]\nname = 'ftlc-demo'\nversion = '0.1.0'\n[dependencies]\nargparse = '*'\n",
+        );
+        let repo = root.join("argparse");
+        write_file(&repo, "argparse.c", "int parse(void) { return 0; }\n");
+        for args in [
+            &["init", "-q"][..],
+            &["add", "argparse.c"],
+            &[
+                "-c",
+                "user.name=Hut Test",
+                "-c",
+                "user.email=hut@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "Fixture",
+            ],
+            &["tag", "v1.0.0"],
+        ] {
+            let result = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert_success(&result, "prepare local argparse repository");
+        }
+
+        let bin = root.join("bin");
+        for driver in ["gcc", "g++", "cc", "ftlc"] {
+            write_tool(&bin, driver, DRIVER);
+        }
+        write_tool(
+            &bin,
+            "ar",
+            "#!/bin/sh\nIFS= read -r driver < \"$3\"\nprintf '%s\\n' \"$driver\" > \"$2\"\n",
+        );
+        let path = std::env::join_paths(
+            std::iter::once(bin.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let cache = root.join("cache");
+        let build = |cc| {
+            let mut cmd = command(root, &["build"]);
+            cmd.env("PATH", &path)
+                .env("XDG_CACHE_HOME", &cache)
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .env("GIT_CONFIG_COUNT", "1")
+                .env(
+                    "GIT_CONFIG_KEY_0",
+                    format!("url.file://{}.insteadOf", repo.display()),
+                )
+                .env(
+                    "GIT_CONFIG_VALUE_0",
+                    "https://github.com/cofyc/argparse.git",
+                );
+            if let Some(cc) = cc {
+                cmd.env("CC", cc);
+            }
+            cmd.output().unwrap()
+        };
+        assert_success(&build(None), "system dependency build");
+        let calls = take_invocations(root);
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.starts_with("cc -c ") && call.contains("/argparse.c ")),
+            "{calls:?}"
+        );
+
+        let ftlc = bin.join("ftlc");
+        assert_success(&build(Some(&ftlc)), "FTLC dependency build selected by CC");
+        let calls = take_invocations(root);
+        assert!(
+            calls.iter().any(|call| call.starts_with("ftlc -c ")
+                && call.contains("/argparse.c ")
+                && call.contains("/.hut-ftlc/")),
+            "{calls:?}"
+        );
+        let package = cache.join("hut/cache/argparse/v1.0.0");
+        let normal_archive = package.join("libargparse.a");
+        let ftlc_archive = package.join(".hut-ftlc/libargparse.a");
+        assert_eq!(std::fs::read_to_string(normal_archive).unwrap(), "cc\n");
+        assert_eq!(std::fs::read_to_string(ftlc_archive).unwrap(), "ftlc\n");
+        let ftlc_link = calls.last().unwrap();
+        assert!(
+            ftlc_link.contains(&format!(
+                "-L{}/.hut-ftlc -L{} -largparse",
+                package.display(),
+                package.display()
+            )),
+            "{ftlc_link}"
+        );
+
+        assert_success(&build(None), "switch back to the system dependency cache");
+        let calls = take_invocations(root);
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.contains("argparse.c") || call.contains(".hut-ftlc")),
+            "{calls:?}"
+        );
+        assert_success(
+            &build(Some(&ftlc)),
+            "switch back to the FTLC dependency cache",
+        );
+        let calls = take_invocations(root);
+        assert!(
+            !calls.iter().any(|call| call.contains("argparse.c")),
+            "{calls:?}"
+        );
+        assert!(calls.last().unwrap().contains("/.hut-ftlc "), "{calls:?}");
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Test 14: dev --help shows watch/rebuild info
 // ═══════════════════════════════════════════════════════════════════════════

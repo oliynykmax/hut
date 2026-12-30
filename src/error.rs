@@ -38,8 +38,11 @@ pub enum HutError {
     #[error("Registry error: {0}")]
     Registry(String),
 
-    #[error("No C/C++ compiler found. Install gcc or clang.")]
+    #[error("No C/C++ compiler found. Install gcc, clang, or ftlc.")]
     NoCompiler,
+
+    #[error("FTLC was selected but ftlc was not found in PATH.")]
+    FtlcUnavailable,
 
     #[error("Not a hut project (no hut.toml found)")]
     NotAProject,
@@ -135,7 +138,7 @@ mod tests {
         let err = HutError::NoCompiler;
         assert_eq!(
             err.to_string(),
-            "No C/C++ compiler found. Install gcc or clang."
+            "No C/C++ compiler found. Install gcc, clang, or ftlc."
         );
     }
 

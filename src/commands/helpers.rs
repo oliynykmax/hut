@@ -28,20 +28,12 @@ pub fn lockfile_path() -> PathBuf {
 
 /// Scan for available C compilers on the system
 pub fn available_compilers() -> Vec<String> {
-    let mut found = Vec::new();
-    for cc in &["gcc", "clang"] {
-        if std::process::Command::new("which")
-            .arg(cc)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {
-            found.push(cc.to_string());
-        }
-    }
-    found
+    hut::builder::NAMED_COMPILERS
+        .iter()
+        .copied()
+        .filter(|cc| command_exists(cc))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Check if a command exists in PATH

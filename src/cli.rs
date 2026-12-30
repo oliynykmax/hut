@@ -65,7 +65,7 @@ pub enum Commands {
         /// Build in release mode
         #[arg(long, short)]
         release: bool,
-        /// Compiler to use: auto, gcc, clang
+        /// Compiler to use: auto, gcc, clang, ftlc
         #[arg(long, short = 'c')]
         compiler: Option<String>,
     },

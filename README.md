@@ -208,13 +208,26 @@ hut needs a C/C++ compiler toolchain on your system:
 
 | Dependency | Why | Install |
 |---|---|---|
-| **gcc** or **clang** | Compiles C/C++ projects | `apt install gcc` or `apt install clang` |
-| **g++** or **clang++** | Compiles C++ projects (optional) | `apt install g++` or comes with clang |
+| **gcc**, **clang**, or **ftlc** | Compiles C/C++ projects | `apt install gcc`, `apt install clang`, or [install Rysana FTLC](https://github.com/rysana-os/ftlc) |
+| **g++** or **clang++** | Compiles C++ projects with GCC or Clang | `apt install g++` or comes with clang |
 | **git** | Fetches git-based package dependencies | `apt install git` |
 | **libtcc** | JIT compilation via `hut run --jit` (optional) | `apt install tcc libtcc-dev` |
 | **Rust** | Builds hut itself from source | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
 
-> hut auto-detects available compilers at runtime. If you only have gcc, it uses gcc. If you have both, it asks which you prefer (once, saved to `hut.toml`).
+### Choose a compiler
+
+Put `ftlc` on your `PATH` and run `hut build --compiler ftlc` to save the selection.
+You can also set `compiler = "ftlc"` under `[build]` in `hut.toml`.
+Hut uses `ftlc` to compile C and C++ and to link the executable.
+FTLC can only link objects and archives built with FTLC. Hut rebuilds source
+dependencies with `ftlc` and caches their archives separately. Packages with
+custom build commands must produce FTLC-compatible libraries themselves.
+
+An available `CC` takes precedence over the saved or command-line selection.
+When both `CC` and `CXX` are available, Hut uses them as the C and C++ drivers.
+When only `CC` is available, Hut infers the C++ driver.
+With the default `compiler = "auto"`, Hut tries `gcc`, `clang`, `ftlc`, then `cc`.
+Interactive `hut init` and `hut build --compiler auto` let you select an installed named compiler.
 
 ---
 

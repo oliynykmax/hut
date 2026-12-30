@@ -625,11 +625,14 @@ pub fn install_dependencies(config: &HutConfig, cache_dir: &Path) -> HutResult<(
     Ok(())
 }
 
+const FTLC_BUILD_DIR: &str = ".hut-ftlc";
+
 /// Scan a directory for `.a` files and return their parent directories.
 fn scan_lib_dirs(pkg_path: &Path) -> Vec<PathBuf> {
     let mut lib_dirs: Vec<PathBuf> = Vec::new();
     for entry in walkdir::WalkDir::new(pkg_path)
         .into_iter()
+        .filter_entry(|entry| entry.depth() != 1 || entry.file_name() != FTLC_BUILD_DIR)
         .filter_map(|e| e.ok())
     {
         if entry.file_type().is_file() {
@@ -685,6 +688,18 @@ pub fn auto_build_package_source(
     defines: &[String],
     cflags: &[String],
 ) -> HutResult<Vec<PathBuf>> {
+    auto_build_package_source_with_driver(name, pkg_path, sources, includes, defines, cflags, None)
+}
+
+pub(crate) fn auto_build_package_source_with_driver(
+    name: &str,
+    pkg_path: &Path,
+    sources: &[String],
+    includes: &[String],
+    defines: &[String],
+    cflags: &[String],
+    ftlc: Option<&str>,
+) -> HutResult<Vec<PathBuf>> {
     use std::process::Command;
 
     // Expand source glob patterns
@@ -721,7 +736,19 @@ pub fn auto_build_package_source(
 
     // Check if the archive is already up-to-date (skip recompilation)
     let lib_name = format!("lib{name}.a");
-    let lib_path = pkg_path.join(&lib_name);
+    let lib_dir = if ftlc.is_some() {
+        pkg_path.join(FTLC_BUILD_DIR)
+    } else {
+        pkg_path.to_path_buf()
+    };
+    let lib_path = lib_dir.join(&lib_name);
+    let archive_dirs = || {
+        let mut dirs = scan_lib_dirs(pkg_path);
+        if ftlc.is_some() {
+            dirs.insert(0, lib_dir.clone());
+        }
+        dirs
+    };
     if lib_path.exists() {
         let lib_modified = match std::fs::metadata(&lib_path).and_then(|m| m.modified()) {
             Ok(t) => t,
@@ -735,8 +762,7 @@ pub fn auto_build_package_source(
         });
         if all_fresh {
             status("Cached", &format!("{} archive", name));
-            let lib_dirs = scan_lib_dirs(pkg_path);
-            return Ok(lib_dirs);
+            return Ok(archive_dirs());
         }
     }
 
@@ -756,8 +782,9 @@ pub fn auto_build_package_source(
     }
 
     // Compile each source file
-    let obj_dir = pkg_path.join(".hut-build");
-    std::fs::create_dir_all(&obj_dir)?;
+    std::fs::create_dir_all(&lib_dir)?;
+    let work_dir = tempfile::tempdir_in(&lib_dir)?;
+    let obj_dir = work_dir.path();
 
     let mut object_files: Vec<PathBuf> = Vec::new();
     for source in &source_files {
@@ -770,7 +797,7 @@ pub fn auto_build_package_source(
         let obj_path = obj_dir.join(&obj_name);
 
         let is_cpp = source.extension().map_or(false, |e| e == "cpp" || e == "cc" || e == "cxx" || e == "c++");
-        let compiler = if is_cpp { "c++" } else { "cc" };
+        let compiler = ftlc.unwrap_or(if is_cpp { "c++" } else { "cc" });
 
         let mut cmd = Command::new(compiler);
         cmd.arg("-c");
@@ -809,9 +836,10 @@ pub fn auto_build_package_source(
 
     status("Archiving", &format!("{} → {}", name, lib_name));
 
+    let archive_path = obj_dir.join(lib_name);
     let mut ar_cmd = Command::new("ar");
     ar_cmd.arg("rcs");
-    ar_cmd.arg(&lib_path);
+    ar_cmd.arg(&archive_path);
     for obj in &object_files {
         ar_cmd.arg(obj);
     }
@@ -827,10 +855,9 @@ pub fn auto_build_package_source(
         return Err(HutError::Other(format!("Archiving of {name} failed:\n{stderr}")));
     }
 
-    // Clean up object files
-    let _ = std::fs::remove_dir_all(&obj_dir);
+    std::fs::rename(archive_path, lib_path)?;
 
-    let lib_dirs = scan_lib_dirs(pkg_path);
+    let lib_dirs = archive_dirs();
     status("Built", &format!("{} ({} lib dir(s))", name, lib_dirs.len()));
     Ok(lib_dirs)
 }

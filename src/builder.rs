@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -14,6 +15,8 @@ use crate::package::ResolvedDependency;
 // ---------------------------------------------------------------------------
 // Compiler detection
 // ---------------------------------------------------------------------------
+
+pub const NAMED_COMPILERS: &[&str] = &["gcc", "clang", "ftlc"];
 
 /// Detected compiler toolchain
 #[derive(Debug, Clone)]
@@ -55,13 +58,12 @@ fn detect_compiler(preference: &str) -> HutResult<Compiler> {
     let candidates: &[&str] = match preference {
         "clang" => &["clang", "clang++"],
         "gcc" => &["gcc", "g++"],
-        _ => {
-            // "auto": try CC/CXX env first (already done), then gcc, then clang, then cc
-            &["gcc", "clang", "cc"]
-        }
+        "ftlc" => &["ftlc"],
+        _ => NAMED_COMPILERS,
     };
+    let fallback = (!NAMED_COMPILERS.contains(&preference)).then_some("cc");
 
-    for candidate in candidates {
+    for candidate in candidates.iter().copied().chain(fallback) {
         if command_exists(candidate) {
             let is_clang = candidate.contains("clang");
             return Ok(Compiler {
@@ -73,7 +75,23 @@ fn detect_compiler(preference: &str) -> HutResult<Compiler> {
         }
     }
 
-    Err(HutError::NoCompiler)
+    if preference == "ftlc" {
+        Err(HutError::FtlcUnavailable)
+    } else {
+        Err(HutError::NoCompiler)
+    }
+}
+
+pub(crate) fn ftlc_driver(preference: &str) -> HutResult<Option<String>> {
+    match detect_compiler(preference) {
+        Ok(compiler) if is_ftlc_driver(&compiler.cc) => Ok(Some(compiler.cc)),
+        Ok(_) | Err(HutError::NoCompiler) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn is_ftlc_driver(cmd: &str) -> bool {
+    Path::new(cmd).file_name().is_some_and(|name| name == "ftlc")
 }
 
 fn detect_ar() -> String {
@@ -87,13 +105,17 @@ fn detect_ar() -> String {
 }
 
 fn command_exists(cmd: &str) -> bool {
+    compiler_path(cmd).is_some()
+}
+
+fn compiler_path(cmd: &str) -> Option<Vec<u8>> {
     Command::new("which")
         .arg(cmd)
-        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| output.stdout)
 }
 
 fn infer_cxx(cc: &str) -> String {
@@ -101,6 +123,7 @@ fn infer_cxx(cc: &str) -> String {
         "gcc" => "g++".to_string(),
         "clang" => "clang++".to_string(),
         "cc" => "c++".to_string(),
+        ftlc if is_ftlc_driver(ftlc) => ftlc.to_owned(),
         other => {
             if other.ends_with("gcc") {
                 other.replace("gcc", "g++")
@@ -253,6 +276,24 @@ fn build(
     std::fs::create_dir_all(&obj_dir)?;
     std::fs::create_dir_all(&out_dir)?;
 
+    let mut successful_build_stamp = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(out_dir.join(".hut-compiler"))?;
+    successful_build_stamp.lock()?;
+
+    let mut previous_compiler = Vec::new();
+    successful_build_stamp.read_to_end(&mut previous_compiler)?;
+    let compiler_identity = serde_json::to_vec(&(
+        &compiler.cc,
+        &compiler.cxx,
+        compiler_path(&compiler.cc),
+        (compiler.cc != compiler.cxx).then(|| compiler_path(&compiler.cxx)),
+    ))?;
+    let compiler_matches = previous_compiler == compiler_identity;
+
     let target_name = &config.package.name;
 
     // Collect the global set of flags (used for linking and as a baseline).
@@ -274,7 +315,7 @@ fn build(
 
     for source in &sources {
         let obj_path = source_to_object(source, project_root, release);
-        if is_object_fresh(source, &obj_path) {
+        if compiler_matches && is_object_fresh(source, &obj_path) {
             fresh_files.push(obj_path);
         } else {
             stale_sources.push(source.clone());
@@ -288,6 +329,18 @@ fn build(
             fresh_files.len()
         );
     }
+
+    let output_path = out_dir.join(target_name);
+    if stale_sources.is_empty() && sources.iter().all(|s| is_object_fresh(s, &output_path)) {
+        println!(
+            "{} target(s) unchanged — nothing to do",
+            "   Skipped".bold().dimmed()
+        );
+        return Ok(());
+    }
+
+    successful_build_stamp.set_len(0)?;
+    successful_build_stamp.rewind()?;
 
     // Compile stale source files in parallel using rayon
     use rayon::prelude::*;
@@ -370,7 +423,6 @@ fn build(
         .collect();
 
     // Collect results — abort on first error
-    let fresh_count = fresh_files.len();
     let mut object_files: Vec<PathBuf> = fresh_files; // pre-load cached .o files
     for result in compile_results {
         match result {
@@ -379,32 +431,11 @@ fn build(
         }
     }
 
-    // Check if the target binary is also fresh (no recompilation needed, no link needed)
-    let linking_label = if false {
-        // TODO: detect from config
-        format!("lib{target_name}.a")
-    } else {
-        target_name.clone()
-    };
-    let output_path = out_dir.join(&linking_label);
-
-    if fresh_count == sources.len() && output_path.exists() {
-        // All sources cached AND binary exists — check if binary is newer than all sources
-        let binary_fresh = sources.iter().all(|s| is_object_fresh(s, &output_path));
-        if binary_fresh {
-            println!(
-                "{} target(s) unchanged — nothing to do",
-                "   Skipped".bold().dimmed()
-            );
-            return Ok(());
-        }
-    }
-
     // Link step
     println!(
         "{} {}",
         "    Linking".bold().yellow(),
-        linking_label.dimmed()
+        target_name.dimmed()
     );
 
     {
@@ -463,6 +494,7 @@ fn build(
         }
     }
 
+    successful_build_stamp.write_all(&compiler_identity)?;
     Ok(())
 }
 
@@ -736,10 +768,9 @@ mod tests {
     fn test_object_dir() {
         let root = Path::new("/test/project");
         let obj = object_dir(root, false);
-        assert_eq!(obj, Path::new("/test/project/target/.build"));
-        // release flag doesn't change object dir
+        assert_eq!(obj, Path::new("/test/project/target/debug"));
         let obj_rel = object_dir(root, true);
-        assert_eq!(obj_rel, Path::new("/test/project/target/.build"));
+        assert_eq!(obj_rel, Path::new("/test/project/target/release"));
     }
 
     #[test]
@@ -747,7 +778,7 @@ mod tests {
         let root = Path::new("/test/project");
         let source = Path::new("/test/project/src/main.c");
         let obj = source_to_object(source, root, false);
-        assert_eq!(obj, Path::new("/test/project/target/.build/src/main.o"));
+        assert_eq!(obj, Path::new("/test/project/target/debug/src/main.o"));
     }
 
     #[test]
@@ -755,8 +786,7 @@ mod tests {
         let root = Path::new("/test/project");
         let source = Path::new("/test/project/src/main.c");
         let obj = source_to_object(source, root, true);
-        // object_dir doesn't differ by profile, so same path
-        assert_eq!(obj, Path::new("/test/project/target/.build/src/main.o"));
+        assert_eq!(obj, Path::new("/test/project/target/release/src/main.o"));
     }
 
     #[test]
@@ -766,7 +796,7 @@ mod tests {
         let root = Path::new("/test/project");
         let source = Path::new("/some/other/path/main.c");
         let obj = source_to_object(source, root, false);
-        assert_eq!(obj, Path::new("/test/project/target/.build/main.o"));
+        assert_eq!(obj, Path::new("/test/project/target/debug/main.o"));
     }
 
     #[test]
@@ -775,7 +805,7 @@ mod tests {
         let root = Path::new("/test/project");
         let source = Path::new("main.c");
         let obj = source_to_object(source, root, false);
-        assert_eq!(obj, Path::new("/test/project/target/.build/main.o"));
+        assert_eq!(obj, Path::new("/test/project/target/debug/main.o"));
     }
 
     // -----------------------------------------------------------------------
@@ -922,7 +952,6 @@ mod tests {
 
     #[test]
     fn test_detect_compiler_auto_preference() {
-        // "auto" or empty should try gcc, then clang, then cc
         let result = detect_compiler("auto");
         match result {
             Ok(compiler) => {

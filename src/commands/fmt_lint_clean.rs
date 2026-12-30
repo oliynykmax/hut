@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use colored::Colorize;
 
+use hut::builder::NAMED_COMPILERS;
 use hut::config::HutConfig;
 use hut::error::{HutError, HutResult};
 
@@ -131,17 +132,16 @@ pub fn cmd_lint() -> HutResult<()> {
     let compiler = config.build.compiler.as_str();
 
     let cc = match compiler {
-        "gcc" | "auto" => {
-            if command_exists("gcc") {
-                "gcc"
-            } else if command_exists("clang") {
-                "clang"
-            } else {
-                return Err(HutError::Other(
-                    "No C compiler found. Install gcc or clang.".into(),
-                ));
-            }
-        }
+        "auto" => NAMED_COMPILERS
+            .iter()
+            .copied()
+            .find(|cc| command_exists(cc))
+            .ok_or(HutError::NoCompiler)?,
+        "gcc" => ["gcc", "clang"]
+            .into_iter()
+            .find(|cc| command_exists(cc))
+            .ok_or(HutError::NoCompiler)?,
+        "ftlc" if !command_exists("ftlc") => return Err(HutError::FtlcUnavailable),
         other => other,
     };
 

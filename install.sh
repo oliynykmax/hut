@@ -20,14 +20,14 @@ echo -e "${GREEN}✓${RESET} cargo $(cargo --version | cut -d' ' -f2)"
 
 # ── C compiler ──────────────────────────────────────────
 CC=""
-for c in gcc clang cc; do
+for c in gcc clang ftlc cc; do
     if command -v "$c" &>/dev/null; then
         CC="$c"
         break
     fi
 done
 if [ -z "$CC" ]; then
-    echo -e "${RED}✗ No C compiler found (gcc, clang, or cc)${RESET}"
+    echo -e "${RED}✗ No C compiler found (gcc, clang, ftlc, or cc)${RESET}"
     exit 1
 fi
 echo -e "${GREEN}✓${RESET} C compiler: $CC"
