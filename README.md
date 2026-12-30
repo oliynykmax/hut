@@ -91,12 +91,9 @@ $ hut build
 $ hut run
   Hello from my-app!
 
-# Add a dependency
-$ hut add jdoe/libjson
-  Resolving...
-  Fetching jdoe/libjson@1.2.0
-  Installed jdoe/libjson@1.2.0
-  Updated hut.lock
+# Search for a package and add it
+$ hut search cJSON
+$ hut add cJSON
 
 # Watch and rebuild
 $ hut dev
@@ -107,30 +104,87 @@ $ hut dev
 
 ## 📦 hut.toml
 
-hut uses a simple TOML configuration file. No CMakeLists.txt, no Makefile.
+Run `hut init` to create a manifest and a starter program. This example
+builds the C files directly under `src` and adds two header search paths.
 
 ```toml
 [package]
 name = "my-app"
 version = "0.1.0"
-edition = "2024"
 
 [build]
-kind = "executable"      # or "library", "staticlib"
+kind = "executable"
 sources = ["src/*.c"]
-opt-level = 2            # 0-3, like Rust
-include-dirs = ["include"]
+opt-level = 2
+include-dirs = ["include", "vendor/headers"]
 
 [dependencies]
-jdoe/libjson = "^1.2"
-alice/httplib = "latest"
+cJSON = "^1.7"
 
 [dev-dependencies]
-testlib/test = "^0.1"
-
-[scripts]
-bench = "./benchmarks/run.sh"
+acutest = "latest"
 ```
+
+Hut accepts file paths, directories and globs. Without a source list it
+searches `src/` recursively, then checks the project root for loose files.
+Compiler flags, included headers, and the set of linked objects affect
+whether Hut can reuse a previous build.
+
+### Libraries and named executables
+
+Run `hut create lib` in an empty directory and then `hut build` to produce
+`target/debug/libmylib.a`. For a single library, set `kind = "staticlib"`
+or `kind = "sharedlib"` under `[build]`. Use GCC or Clang for shared libraries.
+
+Declare targets explicitly when a project has multiple entry points.
+`hut build` builds the declared libraries and executables. Use
+`hut run inspect` to select an executable by name.
+
+```toml
+[[libraries]]
+name = "core"
+lib_type = "static"
+sources = ["src/core.c"]
+
+[[executables]]
+name = "inspect"
+sources = ["tools/inspect.c", "src/core.c"]
+
+[[executables]]
+name = "convert"
+sources = ["tools/convert.c", "src/core.c"]
+```
+
+### Tests and CI
+
+Run `hut test` to build and execute tests. By default, each C or C++ file
+under `tests/` supplies a test entry point. Hut includes project sources
+that do not define `main`. For a test with several files, list every source
+in a `[[tests]]` block. Explicit test targets replace discovery.
+
+```toml
+[[tests]]
+name = "core"
+sources = ["tests/core.c", "tests/support.c", "src/core.c"]
+```
+
+Test compilation errors and nonzero test exits fail the command.
+`hut lint` and `hut workspace run` also return a nonzero exit status
+when a tool or workspace member fails.
+
+### Dependencies and local development
+
+Run `hut install` and commit `hut.lock` with the project. Version 2 lockfiles
+record the Git commit and source checksum for remote dependencies. An install
+with an older lockfile resolves its saved versions and writes the new format.
+Hut rejects invalid constraints and errors if no tag satisfies a requested
+version. Use `hut outdated` to check compatible releases and `hut update cJSON`
+to refresh a pin.
+
+Use `hut link ../mylib` to register a local package, then `hut add mylib` in
+the consuming project. Local links follow edits to the working directory.
+Run `hut unlink mylib` to remove the override. A package that only exists
+locally must be linked on each machine that builds the project.
 
 ---
 
@@ -219,15 +273,16 @@ hut needs a C/C++ compiler toolchain on your system:
 Put `ftlc` on your `PATH` and run `hut build --compiler ftlc` to save the selection.
 You can also set `compiler = "ftlc"` under `[build]` in `hut.toml`.
 Hut uses `ftlc` to compile C and C++ and to link the executable.
-FTLC can only link objects and archives built with FTLC. Hut rebuilds source
-dependencies with `ftlc` and caches their archives separately. Packages with
-custom build commands must produce FTLC-compatible libraries themselves.
+FTLC 0.5.5 links static executables and requires objects and archives built
+with FTLC. Hut rebuilds source dependencies and caches their archives by
+compiler. Custom package recipes receive `CC` and `CXX`. Recipes that hardcode
+another compiler must use these variables or provide compatible artifacts.
 
-An available `CC` takes precedence over the saved or command-line selection.
-When both `CC` and `CXX` are available, Hut uses them as the C and C++ drivers.
-When only `CC` is available, Hut infers the C++ driver.
-With the default `compiler = "auto"`, Hut tries `gcc`, `clang`, `ftlc`, then `cc`.
-Interactive `hut init` and `hut build --compiler auto` let you select an installed named compiler.
+An explicit compiler choice takes precedence over `CC` and `CXX`. Hut saves
+a command-line selection after a successful build. With `compiler = "auto"`,
+Hut uses available environment overrides and otherwise tries `gcc`, `clang`,
+`ftlc`, then `cc`. Interactive `hut init` and `hut build --compiler auto`
+let you choose an installed compiler.
 
 ---
 
@@ -263,9 +318,6 @@ hut has a smart include system that automatically manages header-only libraries:
 kind = "executable"
 sources = ["src/*.c"]
 include-dirs = ["include", "vendor/stb"]
-
-[include-only]
-stb_image = "vendor/stb/stb_image.h"
 ```
 
 This ensures header-only libraries are tracked for rebuilds and properly included in the build graph.

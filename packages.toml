@@ -570,7 +570,7 @@ repo = "lvandeve/lodepng"
 description = "PNG encoder/decoder single .cpp/.h no deps"
 includes = ["."]
 sources = ["lodepng.cpp"]
-build = "cc -c -fPIC -x c lodepng.cpp && ar rcs liblodepng.a lodepng.o"
+build = '"${CC:-cc}" -c -fPIC -x c lodepng.cpp && ar rcs liblodepng.a lodepng.o'
 
 [packages."log.c"]
 repo = "rxi/log.c"
@@ -847,7 +847,7 @@ description = "Simple game programming library"
 includes = ["src"]
 libs = ["raylib"]
 cflags = ["-lGL", "-lm", "-lpthread", "-ldl", "-lrt", "-lX11"]
-build = "make -j$(nproc) -C src"
+build = 'make -j$(nproc) -C src CC="${CC:-cc}"'
 
 [packages.ringbuf]
 repo = "rmind/ringbuf"
