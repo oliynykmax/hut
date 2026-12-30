@@ -90,3 +90,28 @@ fn tidy_uses_manifest_flags_and_reports_failure() {
     assert!(args.contains("headers"), "{args}");
     assert!(args.contains("-DSET_BY_HUT=1"), "{args}");
 }
+
+#[test]
+fn lint_checks_all_named_targets_outside_src() {
+    let dir = project();
+    let root = dir.path();
+    let manifest = root.join("hut.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str(
+        r#"
+[[executables]]
+name = "good"
+sources = ["tools/good.c"]
+[[executables]]
+name = "bad"
+sources = ["tools/bad.cpp"]
+"#,
+    );
+    fs::write(manifest, text).unwrap();
+    fs::create_dir(root.join("tools")).unwrap();
+    fs::write(root.join("tools/good.c"), "int main(void){return 0;}").unwrap();
+    fs::write(root.join("tools/bad.cpp"), "#error broken-target\n").unwrap();
+    let result = lint(root);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("broken-target"));
+}
