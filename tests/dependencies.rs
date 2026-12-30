@@ -192,6 +192,42 @@ fn dependency_cache_tracks_compiler_include_environment() {
 }
 
 #[test]
+fn relative_include_paths_in_shared_cache_are_project_specific() {
+    let (fixture, _) = linked_library(
+        "envlib",
+        "lib.c",
+        "#include <envheader.h>\nint value(void){return VALUE;}",
+        "int value(void); int main(void){return value();}",
+    );
+    for value in [71, 82] {
+        let project = fixture.root.path().join(value.to_string());
+        fs::create_dir_all(project.join("headers")).unwrap();
+        for file in ["main.c", "hut.toml"] {
+            fs::copy(fixture.project.join(file), project.join(file)).unwrap();
+        }
+        fs::write(
+            project.join("headers/envheader.h"),
+            format!("#define VALUE {value}\n"),
+        )
+        .unwrap();
+        let output = fixture
+            .command(&["build"])
+            .current_dir(&project)
+            .env("CPATH", "headers")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(
+            Command::new(project.join("target/debug/app"))
+                .status()
+                .unwrap()
+                .code(),
+            Some(value)
+        );
+    }
+}
+
+#[test]
 fn package_listing_shows_cached_tags_and_local_versions() {
     let fixture = Fixture::new(INDEX);
     let demo = fixture.repo("demo");
