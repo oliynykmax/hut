@@ -217,8 +217,7 @@ fn support_sources(config: &HutConfig, root: &Path, tests_dir: &Path) -> HutResu
             if source.starts_with(tests_dir) || support.contains(&source) {
                 continue;
             }
-            let contents = std::fs::read(&source)?;
-            if !defines_main(&String::from_utf8_lossy(&contents)) {
+            if !source_defines_main(&source)? {
                 support.insert(source);
             }
         }
@@ -232,11 +231,15 @@ fn literal_source(path: &Path) -> HutResult<String> {
         .ok_or_else(|| HutError::Build(format!("Source path is not UTF-8: {}", path.display())))
 }
 
-fn defines_main(source: &str) -> bool {
+pub fn source_defines_main(path: &Path) -> HutResult<bool> {
     static NON_CODE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?s)/\*.*?\*/|//[^\n]*|"(?:(?:\\.)|[^"\\])*"|'(?:(?:\\.)|[^'\\])*'"#).unwrap()
     });
-    static MAIN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\bmain\s*\([^;{}]*\)\s*(?:->\s*int\s*)?\{").unwrap());
-    MAIN.is_match(&NON_CODE.replace_all(source, " "))
+    static MAIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\bmain\s*\([^;{}]*\)\s*(?:noexcept(?:\s*\([^;{}]*\))?\s*)?(?:->\s*int\s*)?\{")
+            .unwrap()
+    });
+    let contents = std::fs::read(path)?;
+    let source = String::from_utf8_lossy(&contents);
+    Ok(MAIN.is_match(&NON_CODE.replace_all(&source, " ")))
 }
