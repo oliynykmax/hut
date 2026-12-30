@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -10,7 +10,7 @@ use hut::config::HutConfig;
 use hut::error::HutResult;
 
 use super::build::build_targets;
-use super::find_project_root;
+use super::{cache_dir, find_project_root};
 
 pub fn cmd_dev() -> HutResult<()> {
     let root = find_project_root()?;
@@ -43,6 +43,36 @@ fn rebuild(manifest: &Path) {
 }
 
 fn watched_files(root: &Path) -> BTreeMap<PathBuf, SystemTime> {
+    let cache = cache_dir();
+    let mut files = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![root.to_owned()];
+    let mut names = BTreeSet::new();
+    if let Ok(lock) = hut::Lockfile::load(&root.join("hut.lock")) {
+        names.extend(lock.packages.into_keys());
+    }
+    while let Some(dir) = pending.pop() {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        files.extend(source_files(&dir));
+        if let Ok(config) = HutConfig::load(&dir.join("hut.toml")) {
+            names.extend(config.dependencies.into_keys());
+            names.extend(config.build_dependencies.into_keys());
+            if dir == root {
+                names.extend(config.test_dependencies.into_keys());
+            }
+        }
+        for name in std::mem::take(&mut names) {
+            if let Ok(Some(path)) = hut::fetcher::linked_package_path(&cache, &name) {
+                pending.push(path);
+            }
+        }
+    }
+    files
+}
+
+fn source_files(root: &Path) -> impl Iterator<Item = (PathBuf, SystemTime)> {
     WalkDir::new(root)
         .into_iter()
         .filter_entry(|entry| {
@@ -64,5 +94,4 @@ fn watched_files(root: &Path) -> BTreeMap<PathBuf, SystemTime> {
             let modified = entry.metadata().ok()?.modified().ok()?;
             Some((entry.into_path(), modified))
         })
-        .collect()
 }
