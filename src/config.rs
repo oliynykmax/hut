@@ -332,3 +332,27 @@ version = "1.0"
         assert_eq!(parsed.package.name, "jsonpkg");
     }
 }
+
+#[test]
+fn documented_build_options_and_targets() {
+    let config: HutConfig = toml::from_str(r#"
+[package]
+name = "demo"
+version = "1.0"
+[build]
+kind = "library"
+sources = ["lib/*.c"]
+include-dirs = ["headers"]
+opt-level = 3
+[dev-dependencies]
+harness = "1.0"
+[[executables]]
+name = "demo"
+sources = ["app.c"]
+[[tests]]
+name = "smoke"
+sources = ["verify.c"]
+"#).unwrap();
+    assert_eq!(config.build.opt_level, "3");
+    assert!(config.test_dependencies.contains_key("harness"));
+}
