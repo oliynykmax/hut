@@ -46,6 +46,66 @@ pub fn package_cache_dir(cache_dir: &Path, name: &str) -> HutResult<PathBuf> {
     Ok(cache_dir.join(path))
 }
 
+pub fn cached_packages(cache: &Path) -> HutResult<BTreeMap<String, BTreeSet<String>>> {
+    let mut packages: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if !cache.try_exists()? {
+        return Ok(packages);
+    }
+    let mut entries = WalkDir::new(cache).min_depth(2).into_iter();
+    while let Some(entry) = entries.next() {
+        let entry = entry.map_err(|error| HutError::Other(error.to_string()))?;
+        let path = entry.path();
+        let name = path
+            .parent()
+            .expect("cache subdirectory")
+            .strip_prefix(cache)
+            .expect("path beneath cache")
+            .to_string_lossy();
+        if entry.file_name() == "linked" {
+            let version = linked_package_path(cache, &name)
+                .ok()
+                .flatten()
+                .and_then(|path| HutConfig::load(&path.join("hut.toml")).ok())
+                .map(|config| format!("linked {}", config.package.version))
+                .unwrap_or_else(|| "broken link".to_owned());
+            packages
+                .entry(name.into_owned())
+                .or_default()
+                .insert(version);
+        } else if entry.file_name() == "git" && entry.file_type().is_dir() {
+            for checkout in WalkDir::new(path).min_depth(2).max_depth(2) {
+                let checkout = checkout.map_err(|error| HutError::Other(error.to_string()))?;
+                let commit = checkout.file_name().to_string_lossy();
+                if !is_git_id(&commit) {
+                    continue;
+                }
+                let metadata = checkout.path().join(".git");
+                if !metadata.join("hut-checksum").is_file() {
+                    continue;
+                }
+                let version = match std::fs::read_to_string(metadata.join("hut-version")) {
+                    Ok(version) if version == "HEAD" => format!("HEAD@{}", &commit[..12]),
+                    Ok(version) => version,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        commit[..12].to_string()
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                packages
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(version);
+            }
+        } else if entry.file_name() != "builds" {
+            continue;
+        }
+        if entry.file_type().is_dir() {
+            entries.skip_current_dir();
+        }
+    }
+    Ok(packages)
+}
+
 pub fn linked_package_path(cache_dir: &Path, name: &str) -> HutResult<Option<PathBuf>> {
     let path = package_cache_dir(cache_dir, name)?.join("linked");
     match std::fs::symlink_metadata(&path) {
@@ -305,6 +365,7 @@ pub(crate) fn fetch_revision(
         let integrity = hash_directory(stage.path())?;
         check_integrity(name, stage.path(), &integrity, expected)?;
         std::fs::write(stage.path().join(".git/hut-checksum"), &integrity)?;
+        std::fs::write(stage.path().join(".git/hut-version"), &revision.version)?;
         if let Err(e) = std::fs::rename(stage.path(), &path) {
             if !path.is_dir() {
                 return Err(e.into());

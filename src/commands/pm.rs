@@ -1,6 +1,5 @@
 // ── cmd_publish, cmd_pm ──────────────────────────────────────────────────────────
 
-
 use colored::Colorize;
 
 use crate::cli::PmCommand;
@@ -47,38 +46,15 @@ pub fn cmd_pm(sub: PmCommand) -> HutResult<()> {
             }
         }
         PmCommand::Ls => {
-            let cache = cache_dir();
-            if !cache.exists() {
+            let packages = hut::fetcher::cached_packages(&cache_dir())?;
+            if packages.is_empty() {
                 println!("{}", "Cache is empty.".dimmed());
                 return Ok(());
             }
-
             println!("{}", "Cached packages:".bold());
-            if let Ok(entries) = std::fs::read_dir(&cache) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir()
-                        && let Some(name) = path.file_name().and_then(|n| n.to_str())
-                    {
-                        if name.starts_with('.') {
-                            continue;
-                        }
-                        print!("  {}", name.bold());
-                        // List versions
-                        if let Ok(versions) = std::fs::read_dir(&path) {
-                            let vlist: Vec<_> = versions
-                                .flatten()
-                                .filter(|e| e.path().is_dir())
-                                .map(|e| e.file_name().to_string_lossy().to_string())
-                                .collect();
-                            if !vlist.is_empty() {
-                                println!("  ({})", vlist.join(", ").dimmed());
-                            } else {
-                                println!();
-                            }
-                        }
-                    }
-                }
+            for (name, versions) in packages {
+                let versions = versions.into_iter().collect::<Vec<_>>().join(", ");
+                println!("  {}  ({})", name.bold(), versions.dimmed());
             }
         }
         PmCommand::Bin => {
