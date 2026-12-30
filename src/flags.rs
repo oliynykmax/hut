@@ -198,27 +198,10 @@ pub fn collect_flags(
         .iter()
         .any(|d| d.cflags.iter().any(|f| f == "-pthread"));
     if needs_pthread {
-        cflags.push("-pthread".to_string());
         ldflags.push("-pthread".to_string());
     }
 
-    // Deduplicate while preserving order
-    cflags = dedup_ordered(cflags);
-    ldflags = dedup_ordered(ldflags);
-
     Flags { cflags, ldflags }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Deduplicate a vector while preserving insertion order.
-fn dedup_ordered<T: Eq + std::hash::Hash + Clone>(v: Vec<T>) -> Vec<T> {
-    let mut seen = HashSet::new();
-    v.into_iter()
-        .filter(|item| seen.insert(item.clone()))
-        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -521,14 +504,12 @@ mod tests {
     }
 
     #[test]
-    fn test_dedup_preserves_order() {
+    fn test_extra_flags_preserve_order_and_repetition() {
         let mut cfg = make_basic_config();
-        // Add duplicate defines — should only appear once
-        cfg.build.extra_cflags = vec!["-DFOO".into(), "-DBAR".into(), "-DFOO".into()];
+        cfg.build.extra_cflags = vec!["-DFOO".into(), "-UFOO".into(), "-DFOO".into()];
         let src = std::path::Path::new("src/main.c");
         let flags = collect_flags(&cfg, &[], "testproj", &[], src, false);
-        let foo_count = flags.cflags.iter().filter(|f| *f == "-DFOO").count();
-        assert_eq!(foo_count, 1, "-DFOO should not be duplicated");
+        assert!(flags.cflags.starts_with(&cfg.build.extra_cflags));
     }
 
     #[test]
