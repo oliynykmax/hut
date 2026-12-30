@@ -101,13 +101,7 @@ fn configured_sources(sources: &[String], config: &HutConfig) -> Vec<String> {
 }
 
 fn validate_name(name: &str) -> HutResult<()> {
-    if name.trim().is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains(['/', '\\', ':'])
-        || name.chars().any(char::is_control)
-        || name.starts_with(TEST_ARTIFACT_PREFIX)
-    {
+    if !builder::valid_target_name(name) {
         return Err(HutError::Config(format!("Invalid target name '{name}'.")));
     }
     Ok(())
@@ -149,7 +143,9 @@ pub fn test_targets(config: &HutConfig, root: &Path) -> HutResult<Vec<TestCase>>
     if !config.tests.is_empty() {
         let mut names = HashSet::new();
         for test in &config.tests {
-            validate_name(&test.name)?;
+            if test.name.is_empty() {
+                return Err(HutError::Config("Test name cannot be empty.".into()));
+            }
             if !names.insert(&test.name) {
                 return Err(HutError::Config(format!(
                     "Duplicate test target '{}'.",
@@ -195,13 +191,17 @@ pub fn test_targets(config: &HutConfig, root: &Path) -> HutResult<Vec<TestCase>>
         }
     }
 
+    let mut artifacts = (0..)
+        .map(|index| format!("{TEST_ARTIFACT_PREFIX}{index}"))
+        .filter(|name| {
+            &config.package.name != name && !config.executables.iter().any(|exe| &exe.name == name)
+        });
     Ok(cases
         .into_iter()
-        .enumerate()
-        .map(|(index, (name, sources))| TestCase {
+        .map(|(name, sources)| TestCase {
             name,
             target: ProjectTarget {
-                name: format!("{TEST_ARTIFACT_PREFIX}{index}"),
+                name: artifacts.next().unwrap(),
                 kind: BuildKind::Executable,
                 sources,
             },
@@ -211,13 +211,32 @@ pub fn test_targets(config: &HutConfig, root: &Path) -> HutResult<Vec<TestCase>>
 
 fn support_sources(config: &HutConfig, root: &Path, tests_dir: &Path) -> HutResult<Vec<String>> {
     let mut support = BTreeSet::new();
+    let (cc, cxx) = builder::compiler_drivers(&config.build.compiler)?;
+    let mut includes = builder::project_includes(config, &[], root);
+    let namespace = root.join(".hut/include");
+    if namespace.is_dir() {
+        includes.push(namespace);
+    }
     for target in project_targets(config)? {
         let target_config = target.config_for(config);
         for source in builder::collect_sources(&target_config, root)? {
             if source.starts_with(tests_dir) || support.contains(&source) {
                 continue;
             }
-            if !source_defines_main(&source)? {
+            let driver = if builder::is_cpp_file(&source) {
+                &cxx
+            } else {
+                &cc
+            };
+            let flags = crate::flags::collect_flags(
+                &target_config,
+                &[],
+                &target.name,
+                &includes,
+                &source,
+                false,
+            );
+            if !preprocessed_main(&source, root, driver, &flags.cflags)? {
                 support.insert(source);
             }
         }
@@ -232,6 +251,38 @@ fn literal_source(path: &Path) -> HutResult<String> {
 }
 
 pub fn source_defines_main(path: &Path) -> HutResult<bool> {
+    let root = std::env::current_dir()?;
+    if let Ok((cc, cxx)) = builder::compiler_drivers("auto") {
+        let driver = if builder::is_cpp_file(path) {
+            &cxx
+        } else {
+            &cc
+        };
+        return preprocessed_main(path, &root, driver, &[]);
+    }
+    Ok(contains_main(&std::fs::read(path)?))
+}
+
+fn preprocessed_main(path: &Path, root: &Path, driver: &str, flags: &[String]) -> HutResult<bool> {
+    let mut cmd = builder::driver_command(driver);
+    cmd.current_dir(root)
+        .args(builder::preprocess_flags(flags))
+        .args(["-E", "-o", "-"]);
+    builder::add_source_arg(&mut cmd, path);
+    if let Ok(output) = cmd.output() {
+        if output.status.success() {
+            return Ok(contains_main(&output.stdout));
+        }
+        if contains_main(&output.stdout) {
+            return Ok(true);
+        }
+    }
+
+    // Init and test discovery can run before dependency headers are available.
+    Ok(contains_main(&std::fs::read(path)?))
+}
+
+fn contains_main(contents: &[u8]) -> bool {
     static NON_CODE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?s)/\*.*?\*/|//[^\n]*|"(?:(?:\\.)|[^"\\])*"|'(?:(?:\\.)|[^'\\])*'"#).unwrap()
     });
@@ -239,7 +290,6 @@ pub fn source_defines_main(path: &Path) -> HutResult<bool> {
         Regex::new(r"\bmain\s*\([^;{}]*\)\s*(?:noexcept(?:\s*\([^;{}]*\))?\s*)?(?:->\s*int\s*)?\{")
             .unwrap()
     });
-    let contents = std::fs::read(path)?;
-    let source = String::from_utf8_lossy(&contents);
-    Ok(MAIN.is_match(&NON_CODE.replace_all(&source, " ")))
+    let source = String::from_utf8_lossy(contents);
+    MAIN.is_match(&NON_CODE.replace_all(&source, " "))
 }

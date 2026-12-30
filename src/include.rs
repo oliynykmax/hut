@@ -27,7 +27,14 @@ pub fn resolve_includes(deps: &[ResolvedDependency], project_root: &Path) -> Vec
     }
 
     // Phase 2: Generate the aggregated .hut/include symlink directory
+    if deps.is_empty() {
+        return include_paths;
+    }
     generate_hut_include_dir(deps, project_root);
+    let namespace = project_root.join(".hut/include");
+    if deps.iter().any(|dep| namespace.join(&dep.name).is_dir()) && seen.insert(namespace.clone()) {
+        include_paths.push(namespace);
+    }
 
     include_paths
 }

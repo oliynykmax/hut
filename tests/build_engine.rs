@@ -43,7 +43,8 @@ impl Project {
         let mut command = self.command(env!("CARGO_BIN_EXE_hut"));
         command
             .arg("build")
-            .env("XDG_CONFIG_HOME", self.root().join("config"));
+            .env("XDG_CONFIG_HOME", self.root().join("config"))
+            .env("XDG_CACHE_HOME", self.root().join("cache"));
         command
     }
 
@@ -502,4 +503,278 @@ fn real_ftlc_uses_depfiles_and_reports_unsupported_link_inputs() {
         "{error}"
     );
     assert_eq!(project.exit_code("./target/debug/app"), 4);
+}
+
+#[test]
+fn rebuilds_when_an_optional_header_appears_or_disappears() {
+    let project = Project::new();
+    project.configure(
+        "app",
+        "",
+        "compiler = 'gcc'\nextra-cflags = ['@includes.rsp']",
+    );
+    project.write("includes.rsp", "-Ioverlay -Ivendor");
+    project.write(
+        "src/main.c",
+        r#"
+#include <probe.h>
+#if __has_include("optional.h")
+#include "optional.h"
+#else
+#define OPTIONAL 0
+#endif
+int main(void) { return NEXT + OPTIONAL; }
+"#,
+    );
+    project.write(
+        "overlay/probe.h",
+        r#"
+#if __has_include_next(<probe.h>)
+#include_next <probe.h>
+#else
+#define NEXT 0
+#endif
+"#,
+    );
+    project.build();
+    assert_eq!(project.exit_code("./target/debug/app"), 0);
+    assert!(project.build().contains("Skipped"));
+
+    project.write("vendor/probe.h", "#define NEXT 10");
+    project.build();
+    assert_eq!(project.exit_code("./target/debug/app"), 10);
+
+    project.write("src/optional.h", "#define OPTIONAL 7");
+    project.build();
+    assert_eq!(project.exit_code("./target/debug/app"), 17);
+    assert!(project.build().contains("Skipped"));
+
+    fs::remove_file(project.root().join("vendor/probe.h")).unwrap();
+    project.build();
+    assert_eq!(project.exit_code("./target/debug/app"), 7);
+}
+
+#[test]
+fn rebuilds_after_a_compile_response_file_changes() {
+    let project = Project::new();
+    project.configure(
+        "app",
+        "",
+        "compiler = 'gcc'\nextra-cflags = ['@compile.rsp']",
+    );
+    project.write("compile.rsp", "@nested.rsp");
+    project.write("nested.rsp", "-DVALUE=7");
+    project.write("src/main.c", "int main(void) { return VALUE; }");
+    project.build();
+    assert_eq!(project.exit_code("./target/debug/app"), 7);
+    assert!(project.build().contains("Skipped"));
+
+    project.write("nested.rsp", "-DVALUE=8");
+    project.build();
+    assert_eq!(project.exit_code("./target/debug/app"), 8);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn relinks_when_scripts_and_link_response_files_change() {
+    let project = Project::new();
+    project.write(
+        "src/main.c",
+        r#"
+#include <stdint.h>
+extern char value;
+int main(void) { return (int)(uintptr_t)&value; }
+"#,
+    );
+    for args in [
+        "'-T', 'layout.ld'",
+        "'-Tlayout.ld'",
+        "'-Wl,-T,layout.ld'",
+        "'-Wl,-Tlayout.ld'",
+        "'--script=layout.ld'",
+        "'--script', 'layout.ld'",
+        "'@link.rsp'",
+        "'-Wl,@link.rsp'",
+    ] {
+        project.configure(
+            "app",
+            "",
+            &format!("compiler = 'gcc'\nextra-ldflags = ['-no-pie', {args}]"),
+        );
+        project.write("layout.ld", "SECTIONS { value = 11; } INSERT AFTER .text;");
+        project.write("link.rsp", "-T layout.ld");
+        project.build();
+        assert_eq!(project.exit_code("./target/debug/app"), 11, "{args}");
+        project.write("layout.ld", "SECTIONS { value = 22; } INSERT AFTER .text;");
+        let output = project.build();
+        assert!(
+            output.contains("Linking") && !output.contains("Compiling"),
+            "{args}: {output}"
+        );
+        assert_eq!(project.exit_code("./target/debug/app"), 22, "{args}");
+    }
+
+    project.write("other.ld", "SECTIONS { value = 33; } INSERT AFTER .text;");
+    project.write("link.rsp", "-T other.ld");
+    let output = project.build();
+    assert!(
+        output.contains("Linking") && !output.contains("Compiling"),
+        "{output}"
+    );
+    assert_eq!(project.exit_code("./target/debug/app"), 33);
+    assert!(project.build().contains("Skipped"));
+}
+
+#[test]
+fn keeps_system_dependencies_with_user_dependency_flags() {
+    for mode in ["-MMD", "-MM"] {
+        let project = Project::new();
+        project.configure(
+            "app",
+            "",
+            &format!("compiler = 'gcc'\nextra-cflags = ['{mode}']"),
+        );
+        project.write("system/value.h", "#define VALUE 11");
+        project.write(
+            "src/main.c",
+            "#include <value.h>\nint main(void) { return VALUE; }",
+        );
+        let build = || run(project.hut().env("C_INCLUDE_PATH", "system"));
+        build();
+        assert_eq!(project.exit_code("./target/debug/app"), 11);
+        assert!(build().contains("Skipped"));
+
+        project.write("system/value.h", "#define VALUE 22");
+        build();
+        assert_eq!(project.exit_code("./target/debug/app"), 22);
+    }
+}
+
+#[test]
+fn rebuilds_same_size_inputs_with_preserved_mtime() {
+    let project = Project::new();
+    project.configure("app", "", "compiler = 'gcc'");
+    project.write(
+        "src/main.c",
+        "#include \"value.h\"\nint main(void) { return VALUE + 1; }",
+    );
+    project.write("src/value.h", "#define VALUE 1");
+    project.build();
+    assert_eq!(project.exit_code("./target/debug/app"), 2);
+
+    for (path, replacement, expected) in [
+        ("src/value.h", "#define VALUE 2", 3),
+        (
+            "src/main.c",
+            "#include \"value.h\"\nint main(void) { return VALUE + 3; }",
+            5,
+        ),
+    ] {
+        let file = project.root().join(path);
+        let original = file.metadata().unwrap();
+        assert_eq!(original.len(), replacement.len() as u64);
+        project.write(path, replacement);
+        fs::File::open(&file)
+            .unwrap()
+            .set_modified(original.modified().unwrap())
+            .unwrap();
+        project.build();
+        assert_eq!(project.exit_code("./target/debug/app"), expected);
+    }
+}
+
+#[test]
+fn rebuilds_when_source_date_epoch_changes() {
+    let project = Project::new();
+    project.configure("app", "", "compiler = 'gcc'");
+    project.write(
+        "src/main.c",
+        "#include <stdio.h>\nint main(void) { puts(__TIME__); }",
+    );
+    let build = |epoch| run(project.hut().env("SOURCE_DATE_EPOCH", epoch));
+    build("1");
+    assert_eq!(
+        run(&mut project.command("./target/debug/app")).trim(),
+        "00:00:01"
+    );
+    build("61");
+    assert_eq!(
+        run(&mut project.command("./target/debug/app")).trim(),
+        "00:01:01"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn namespaced_headers_and_inherited_ldflags_work_with_dependency_archives() {
+    let project = Project::new();
+    let dep = Project::new();
+    dep.configure("mathdep", "includes = ['include']", "extra-ldflags = ['-Wl,--as-needed', '-lm']\n[[libraries]]\nname = 'mathdep'\nsources = ['src/lib.c']");
+    dep.write("include/value.h", "double value(double input);");
+    dep.write(
+        "src/lib.c",
+        "#include <math.h>\ndouble value(double input) { return cos(input); }",
+    );
+    project.configure("app", "", "compiler = 'gcc'\n[dependencies]\nmathdep = '*'");
+    project.write(
+        "src/main.c",
+        "#include <mathdep/value.h>\nint main(void) { return value(0.0) != 1.0; }",
+    );
+    run(project
+        .command(env!("CARGO_BIN_EXE_hut"))
+        .arg("link")
+        .arg(dep.root())
+        .env("XDG_CONFIG_HOME", project.root().join("config"))
+        .env("XDG_CACHE_HOME", project.root().join("cache")));
+    project.build();
+    assert_eq!(project.exit_code("./target/debug/app"), 0);
+}
+
+#[test]
+fn infers_versioned_cpp_drivers_for_paths_and_wrapper_commands() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = Project::new();
+    for (cc, cxx) in [("gcc-16", "g++-16"), ("clang-23", "clang++-23")] {
+        project.write(cc, "#!/bin/sh\nexec gcc \"$@\"\n");
+        project.write(cxx, "#!/bin/sh\nexec g++ -DSELECTED=7 \"$@\"\n");
+        for name in [cc, cxx] {
+            fs::set_permissions(project.root().join(name), fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let cc = project.root().join(cc);
+        project.configure(
+            "app",
+            "",
+            "compiler = 'auto'\nsources = ['src/main.CPP', 'src/value.CC', 'src/other.CXX']",
+        );
+        project.write("src/main.CPP", "#include <string>\nint value(); int other(); int main() { return std::stoi(std::to_string(value() + other())); }");
+        project.write("src/value.CC", "int value() { return SELECTED; }");
+        project.write("src/other.CXX", "int other() { return 1; }");
+        run(project.hut().args(["--compiler", cc.to_str().unwrap()]));
+        assert_eq!(project.exit_code("./target/debug/app"), 8);
+        run(project
+            .hut()
+            .args(["--compiler", "auto"])
+            .env("CC", format!("env \"{}\" -pipe", cc.display())));
+        assert_eq!(project.exit_code("./target/debug/app"), 8);
+    }
+}
+
+#[test]
+fn uses_cc_arguments_and_reports_warnings_with_an_iso_c_standard() {
+    let project = Project::new();
+    project.configure("app", "", "compiler = 'auto'\nc-standard = 'iso9899:1999'");
+    project.write(
+        "src/main.c",
+        "int main(void) { int unused; return MARKER; }",
+    );
+    let output = project
+        .hut()
+        .env("CC", "gcc -DMARKER=7 -pipe")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unused variable"));
+    assert_eq!(project.exit_code("./target/debug/app"), 7);
 }

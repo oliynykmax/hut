@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime};
 
@@ -22,22 +22,17 @@ pub(crate) use cache::tool_state;
 pub const NAMED_COMPILERS: &[&str] = &["gcc", "clang", "ftlc"];
 
 pub fn compiler_drivers(preference: &str) -> HutResult<(String, String)> {
-    if NAMED_COMPILERS.contains(&preference) {
+    if preference != "auto" {
         if command_exists(preference) {
             return Ok((preference.to_owned(), infer_cxx(preference)));
         }
-        return Err(if preference == "ftlc" {
-            HutError::FtlcUnavailable
-        } else {
-            HutError::NoCompiler
+        return Err(match preference {
+            "ftlc" => HutError::FtlcUnavailable,
+            "gcc" | "clang" => HutError::NoCompiler,
+            _ => HutError::Config(format!(
+                "Unsupported compiler '{preference}': executable not found."
+            )),
         });
-    }
-
-    if preference != "auto" {
-        return Err(HutError::Config(format!(
-            "Unsupported compiler '{preference}'. Use auto, {}.",
-            NAMED_COMPILERS.join(", ")
-        )));
     }
 
     let cc = compiler_from_env("CC")
@@ -55,15 +50,60 @@ pub fn compiler_drivers(preference: &str) -> HutResult<(String, String)> {
 }
 
 fn compiler_from_env(variable: &str) -> Option<String> {
-    std::env::var(variable)
-        .ok()
-        .filter(|cmd| command_exists(cmd))
+    let command = std::env::var(variable).ok()?;
+    let arguments = driver_arguments(&command);
+    arguments
+        .first()
+        .filter(|program| command_exists(program))?;
+    Some(command)
+}
+
+fn driver_arguments(command: &str) -> Vec<String> {
+    if command_exists(command) {
+        vec![command.to_owned()]
+    } else {
+        split_arguments(command)
+    }
+}
+
+fn split_arguments(value: &str) -> Vec<String> {
+    let mut chars = value.chars();
+    let mut arguments = Vec::new();
+    let mut word = None::<String>;
+    let mut quote = None;
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (Some(active), ch) if ch == active => quote = None,
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                word.get_or_insert_with(String::new);
+            }
+            (None, ch) if ch.is_ascii_whitespace() => arguments.extend(word.take()),
+            (None | Some('"'), '\\') => {
+                let next = chars.next().unwrap_or(ch);
+                word.get_or_insert_with(String::new).push(next);
+            }
+            _ => word.get_or_insert_with(String::new).push(ch),
+        }
+    }
+    arguments.extend(word);
+    arguments
+}
+
+pub fn driver_command(driver: &str) -> Command {
+    let arguments = driver_arguments(driver);
+    let mut cmd = Command::new(arguments.first().map_or(driver, String::as_str));
+    cmd.args(arguments.iter().skip(1));
+    cmd
 }
 
 fn is_ftlc_driver(cmd: &str) -> bool {
-    Path::new(cmd)
-        .file_stem()
-        .is_some_and(|name| name == "ftlc")
+    driver_arguments(cmd).iter().any(|arg| {
+        !arg.starts_with('-')
+            && Path::new(arg)
+                .file_stem()
+                .is_some_and(|name| name == "ftlc")
+    })
 }
 
 pub(crate) fn detect_ar() -> &'static str {
@@ -116,24 +156,58 @@ fn compiler_path(cmd: &str) -> Option<PathBuf> {
 }
 
 fn infer_cxx(cc: &str) -> String {
-    if is_ftlc_driver(cc) {
-        return cc.to_owned();
+    let mut arguments = driver_arguments(cc);
+    for argument in &mut arguments {
+        if let Some(cxx) = cxx_driver(argument) {
+            *argument = cxx;
+            return if arguments.len() == 1 {
+                arguments.pop().unwrap()
+            } else {
+                arguments
+                    .iter()
+                    .map(|arg| {
+                        if arg.is_empty() {
+                            r#""""#.to_owned()
+                        } else {
+                            escape_rsp_arg(arg)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+        }
     }
+    cc.to_owned()
+}
+
+fn cxx_driver(cc: &str) -> Option<String> {
     let path = Path::new(cc);
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(cc);
+    let file = path.file_name()?.to_str()?;
+    let (name, extension) = file
+        .strip_suffix(".exe")
+        .map_or((file, ""), |name| (name, ".exe"));
+    let (name, version) = name
+        .rsplit_once('-')
+        .filter(|(_, suffix)| {
+            suffix.starts_with(|ch: char| ch.is_ascii_digit())
+                && suffix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        })
+        .map_or((name, ""), |(base, _)| (base, &name[base.len()..]));
     let cxx = if let Some(prefix) = name.strip_suffix("gcc") {
         format!("{prefix}g++")
     } else if name == "cc" {
         "c++".to_owned()
-    } else if name.contains("clang") && !name.contains("++") {
-        name.replacen("clang", "clang++", 1)
     } else {
-        return cc.to_owned();
+        let prefix = name.strip_suffix("clang")?;
+        format!("{prefix}clang++")
     };
-    path.with_file_name(cxx).to_string_lossy().into_owned()
+    Some(
+        path.with_file_name(format!("{cxx}{version}{extension}"))
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 fn is_c_file(path: &Path) -> bool {
@@ -143,7 +217,7 @@ fn is_c_file(path: &Path) -> bool {
 pub fn is_cpp_file(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()),
-        Some("cpp" | "cxx" | "cc" | "c++" | "C" | "c++m" | "cppm")
+        Some("cpp" | "cxx" | "cc" | "c++" | "C" | "c++m" | "cppm" | "CPP" | "CXX" | "CC")
     )
 }
 
@@ -263,14 +337,24 @@ pub fn project_includes(
         .collect()
 }
 
+pub(crate) fn add_source_arg(cmd: &mut Command, source: &Path) {
+    if matches!(
+        source.extension().and_then(|ext| ext.to_str()),
+        Some("CPP" | "CC" | "CXX")
+    ) {
+        cmd.args(["-x", "c++"]);
+    }
+    cmd.arg(source);
+}
+
+pub(crate) fn valid_target_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name.contains(['/', '\\', '\0'])
+        && !(cfg!(windows) && name.contains(':'))
+}
+
 fn output_name(name: &str, kind: BuildKind) -> HutResult<String> {
-    if name.contains(['/', '\\', ':', '\0'])
-        || !matches!(
-            Path::new(name).components().next(),
-            Some(Component::Normal(_))
-        )
-        || (cfg!(windows) && name.ends_with(['.', ' ']))
-    {
+    if !valid_target_name(name) {
         return Err(HutError::Build(format!("Invalid target name {name:?}")));
     }
     Ok(match kind {
@@ -286,6 +370,7 @@ struct Object<'a> {
     path: PathBuf,
     driver: &'a str,
     flags: Vec<String>,
+    expanded_flags: Vec<String>,
     signature: [u8; 32],
 }
 
@@ -306,15 +391,12 @@ impl Object<'_> {
             "   Compiling".bold().green(),
             relative.display().to_string().dimmed()
         );
-        let mut cmd = Command::new(self.driver);
-        cmd.arg("-c")
-            .arg(self.source)
-            .arg("-o")
-            .arg(&self.path)
-            .args(["-MD", "-MF"])
-            .arg(&depfile)
-            .args(["-MT", "hut"]);
+        let mut cmd = driver_command(self.driver);
+        cmd.arg("-c");
+        add_source_arg(&mut cmd, self.source);
+        cmd.arg("-o").arg(&self.path);
         push_flags(&mut cmd, &self.flags, &self.path.with_extension("rsp"))?;
+        cmd.args(["-MD", "-MF"]).arg(&depfile).args(["-MT", "hut"]);
         let started = SystemTime::now();
         let failure = format!("Compilation of {} failed", self.source.display());
         run_tool(&mut cmd, &failure, false)?;
@@ -338,6 +420,7 @@ pub(crate) fn compile_environment() -> HutResult<impl serde::Serialize> {
         })
     });
     let tools = cache::environment(&[
+        "SOURCE_DATE_EPOCH",
         "SDKROOT",
         "MACOSX_DEPLOYMENT_TARGET",
         "GCC_EXEC_PREFIX",
@@ -401,12 +484,16 @@ fn build(
             };
             let source_key = hex::encode(Sha256::digest(source.as_os_str().as_encoded_bytes()));
             let flags = flags::collect_flags(config, deps, name, &includes, source, release).cflags;
-            let signature = cache::signature((name, state, &flags, &compile_env))?;
+            let (expanded_flags, response_files) =
+                cache::expand_response_files(&flags, project_root);
+            let flags = hut_dependency_flags(flags, &expanded_flags);
+            let signature = cache::signature((name, state, &flags, response_files, &compile_env))?;
             Ok(Object {
                 source,
                 path: cache_dir.join(format!("{source_key}.o")),
                 driver,
                 flags,
+                expanded_flags,
                 signature,
             })
         })
@@ -438,9 +525,15 @@ fn build(
             cxx_source.unwrap_or(first_source),
             release,
         );
-        flags.cflags.into_iter().chain(flags.ldflags).collect()
+        let (expanded_flags, _) = cache::expand_response_files(&flags.cflags, project_root);
+        hut_dependency_flags(flags.cflags, &expanded_flags)
+            .into_iter()
+            .chain(flags.ldflags)
+            .collect()
     };
-    let libraries = cache::library_inputs(&link_flags, project_root);
+    let (expanded_flags, response_files) = cache::expand_response_files(&link_flags, project_root);
+    let link_flags = driver_link_flags(link_flags, &expanded_flags);
+    let (libraries, linker_responses) = cache::library_inputs(&expanded_flags, project_root);
     let object_paths = objects
         .iter()
         .map(|object| &object.path)
@@ -463,6 +556,8 @@ fn build(
         kind,
         cache::tool_state(link_driver),
         &link_flags,
+        response_files,
+        linker_responses,
         link_inputs,
         link_env,
     ))?;
@@ -484,7 +579,7 @@ fn build(
     cache::remove(&stamp)?;
     let temp_dir = tempfile::tempdir_in(cache_dir)?;
     let temp_output = temp_dir.path().join(output_path.file_name().unwrap());
-    let mut cmd = Command::new(link_driver);
+    let mut cmd = driver_command(link_driver);
     let operation = match kind {
         BuildKind::StaticLib => {
             cmd.arg("rcs").arg(&temp_output);
@@ -529,6 +624,27 @@ fn build(
     Ok(())
 }
 
+fn driver_link_flags(flags: Vec<String>, expanded: &[String]) -> Vec<String> {
+    if !expanded
+        .iter()
+        .any(|flag| flag == "--script" || flag.starts_with("--script="))
+    {
+        return flags;
+    }
+    expanded
+        .iter()
+        .map(|flag| {
+            if flag == "--script" {
+                "-T".to_owned()
+            } else if let Some(script) = flag.strip_prefix("--script=") {
+                format!("-T{script}")
+            } else {
+                flag.clone()
+            }
+        })
+        .collect()
+}
+
 fn run_tool(cmd: &mut Command, failure: &str, ftlc_link: bool) -> HutResult<()> {
     let output = cmd.output().map_err(|error| {
         HutError::Build(format!(
@@ -537,6 +653,7 @@ fn run_tool(cmd: &mut Command, failure: &str, ftlc_link: bool) -> HutResult<()> 
         ))
     })?;
     if output.status.success() {
+        io::stderr().write_all(&output.stderr)?;
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -551,6 +668,37 @@ fn run_tool(cmd: &mut Command, failure: &str, ftlc_link: bool) -> HutResult<()> 
         ""
     };
     Err(HutError::Build(format!("{failure}:\n{stderr}{hint}")))
+}
+
+fn dependency_option(flag: &str) -> bool {
+    matches!(flag, "-M" | "-MM" | "-MD" | "-MMD" | "-MG" | "-MP")
+        || ["-MF", "-MT", "-MQ"]
+            .iter()
+            .any(|option| flag.starts_with(option))
+}
+
+pub(crate) fn preprocess_flags(flags: &[String]) -> Vec<&str> {
+    let mut arguments = flags.iter().map(String::as_str);
+    let mut filtered = Vec::new();
+    while let Some(flag) = arguments.next() {
+        if matches!(flag, "-MF" | "-MT" | "-MQ") {
+            arguments.next();
+        } else if !dependency_option(flag) {
+            filtered.push(flag);
+        }
+    }
+    filtered
+}
+
+fn hut_dependency_flags(flags: Vec<String>, expanded: &[String]) -> Vec<String> {
+    if expanded.iter().any(|flag| dependency_option(flag)) {
+        preprocess_flags(expanded)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    } else {
+        flags
+    }
 }
 
 fn push_flags(cmd: &mut Command, flags: &[String], response_file: &Path) -> HutResult<()> {

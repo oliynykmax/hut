@@ -177,10 +177,10 @@ fn explicit_tests_replace_discovery_and_report_compile_and_execution_failures() 
         &format!(
             r#"{PACKAGE}
 [build.target-cflags]
-smoke = ["-DMARKER=12"]
+"parser/core" = ["-DMARKER=12"]
 
 [[tests]]
-name = "smoke"
+name = "parser/core"
 sources = ["checks/smoke.c"]
 
 [[tests]]
@@ -209,7 +209,7 @@ sources = ["checks/failing.c"]
     let out = hut(root, &["test"]);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = failed(out);
-    assert!(stdout.contains("PASS smoke"));
+    assert!(stdout.contains("PASS parser/core"));
     assert!(stdout.contains("1 passed, 2 failed"));
     assert!(stderr.contains("intentional compile failure"));
     assert!(stderr.contains("FAIL failing (exit status: 23)"));
@@ -324,4 +324,55 @@ fn failed_test_rebuild_does_not_run_the_previous_binary() {
     write(root, "tests/check.c", "#error intentional compile failure");
     assert!(failed(hut(root, &["test"])).contains("intentional compile failure"));
     assert!(!root.join("test-ran").exists());
+}
+
+#[test]
+fn discovered_tests_use_preprocessed_entry_points() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "hut.toml",
+        &format!("{PACKAGE}\n[build.defines]\nBUILD_APP = '9'"),
+    );
+    write(
+        root,
+        "src/app.c",
+        "#if BUILD_APP == 9\n#define ENTRY main\nint ENTRY(void) { return 0; }\n#endif",
+    );
+    write(
+        root,
+        "src/support.c",
+        r#"
+/* int main(void) { return 0; } */
+#if 0
+int main(void) { return 0; }
+#endif
+#ifdef STANDALONE
+int main(void) { return 0; }
+#endif
+int value(void) { return 12; }
+"#,
+    );
+    write(
+        root,
+        "tests/unit.c",
+        "int value(void); int main(void) { return value() != 12; }",
+    );
+    assert!(succeeded(hut(root, &["test"])).contains("PASS tests/unit.c"));
+}
+
+#[cfg(unix)]
+#[test]
+fn accepts_colons_in_executable_names() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "hut.toml",
+        &format!("{PACKAGE}\n[[executables]]\nname = 'tool:probe'\nsources = ['src/main.c']"),
+    );
+    write(root, "src/main.c", "int main(void) { return 0; }");
+    succeeded(hut(root, &["run", "tool:probe"]));
+    assert!(root.join("target/debug/tool:probe").is_file());
 }

@@ -3,37 +3,128 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::LazyLock;
 use std::time::SystemTime;
+
+use regex::bytes::Regex;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::error::HutResult;
 
-use super::{Object, compiler_path, is_cpp_file};
+use super::{
+    Object, compiler_path, driver_arguments, driver_command, is_cpp_file, split_arguments,
+};
 
 #[derive(Serialize)]
 pub(crate) struct FileState {
     path: Vec<u8>,
     resolved: Option<Vec<u8>>,
     metadata: Option<(SystemTime, u64)>,
+    digest: Option<[u8; 32]>,
 }
 
-pub(super) fn file_state(path: &Path) -> FileState {
-    FileState {
-        path: path.as_os_str().as_encoded_bytes().to_vec(),
-        resolved: path
-            .canonicalize()
-            .ok()
-            .map(|path| path.into_os_string().into_encoded_bytes()),
-        metadata: fs::metadata(path)
-            .ok()
-            .and_then(|metadata| Some((metadata.modified().ok()?, metadata.len()))),
+impl FileState {
+    fn metadata(path: &Path) -> Self {
+        Self {
+            path: path.as_os_str().as_encoded_bytes().to_vec(),
+            resolved: path
+                .canonicalize()
+                .ok()
+                .map(|path| path.into_os_string().into_encoded_bytes()),
+            metadata: fs::metadata(path)
+                .ok()
+                .and_then(|metadata| Some((metadata.modified().ok()?, metadata.len()))),
+            digest: None,
+        }
     }
 }
 
+pub(super) fn file_state(path: &Path) -> FileState {
+    let mut state = FileState::metadata(path);
+    if state.metadata.is_some() && path.is_file() {
+        let mut digest = Sha256::new();
+        if fs::File::open(path)
+            .and_then(|mut file| io::copy(&mut file, &mut digest))
+            .is_ok()
+        {
+            state.digest = Some(digest.finalize().into());
+        }
+    }
+    state
+}
+
 pub(crate) fn tool_state(command: &str) -> (&str, Option<FileState>) {
-    (command, compiler_path(command).as_deref().map(file_state))
+    let arguments = driver_arguments(command);
+    let state = arguments
+        .first()
+        .and_then(|program| compiler_path(program))
+        .map(|path| {
+            let mut state = FileState::metadata(&path);
+            let wrapped_drivers = arguments
+                .iter()
+                .skip(1)
+                .filter(|arg| super::cxx_driver(arg).is_some())
+                .filter_map(|arg| compiler_path(arg))
+                .map(|path| FileState::metadata(&path))
+                .collect::<Vec<_>>();
+            if !wrapped_drivers.is_empty() {
+                state.digest = signature(wrapped_drivers).ok();
+            }
+            state
+        });
+    (command, state)
+}
+
+pub(super) fn expand_response_files(
+    flags: &[String],
+    root: &Path,
+) -> (Vec<String>, Vec<FileState>) {
+    fn expand(
+        flags: impl IntoIterator<Item = String>,
+        root: &Path,
+        pending: &mut BTreeSet<PathBuf>,
+        expanded: &mut Vec<String>,
+        states: &mut Vec<FileState>,
+    ) {
+        for flag in flags {
+            if let Some(name) = flag.strip_prefix('@').filter(|name| !name.is_empty()) {
+                let path = root.join(name);
+                let mut state = FileState::metadata(&path);
+                if let Ok(bytes) = fs::read(&path) {
+                    state.digest = Some(Sha256::digest(&bytes).into());
+                    states.push(state);
+                    let key = path.canonicalize().unwrap_or(path);
+                    if pending.insert(key.clone()) {
+                        expand(
+                            split_arguments(&String::from_utf8_lossy(&bytes)),
+                            root,
+                            pending,
+                            expanded,
+                            states,
+                        );
+                        pending.remove(&key);
+                    }
+                    continue;
+                }
+                states.push(state);
+            }
+            expanded.push(flag);
+        }
+    }
+
+    let mut expanded = Vec::new();
+    let mut states = Vec::new();
+    expand(
+        flags.iter().cloned(),
+        root,
+        &mut BTreeSet::new(),
+        &mut expanded,
+        &mut states,
+    );
+    (expanded, states)
 }
 
 pub(super) fn environment(names: &[&str]) -> Vec<Option<Vec<u8>>> {
@@ -81,26 +172,68 @@ pub(super) fn object_signature(
         .map(|path| root.join(path))
         .chain([object.source.to_path_buf()])
         .collect::<BTreeSet<_>>();
-    let states = inputs
-        .iter()
-        .map(|path| file_state(path))
-        .collect::<Vec<_>>();
-    if states.iter().any(|state| {
-        !state
-            .metadata
-            .is_some_and(|(modified, _)| modified <= started)
-    }) {
-        return None;
+    let mut states = Vec::new();
+    let mut probes = BTreeSet::new();
+    for path in &inputs {
+        let mut state = FileState::metadata(path);
+        if state.metadata?.0 > started {
+            return None;
+        }
+        let bytes = fs::read(path).ok()?;
+        state.digest = Some(Sha256::digest(&bytes).into());
+        states.push(state);
+        optional_headers(&bytes, &mut probes)?;
     }
 
-    let search_paths = header_search_paths(object, root);
-    let alternatives = alternate_headers(object, &search_paths, &inputs, started)?;
+    let mut search_paths = header_search_paths(object, root);
+    if !probes.is_empty() {
+        search_paths.extend(default_header_search_paths(object, root));
+    }
+    let alternatives = alternate_headers(object, &search_paths, &inputs, &probes, started)?;
     signature((object.signature, states, alternatives)).ok()
+}
+
+fn optional_headers(bytes: &[u8], names: &mut BTreeSet<PathBuf>) -> Option<()> {
+    static PROBE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?-u:\b__has_include(?:_next)?)[\s]*(?:\\\r?\n[\s]*)?\([\s]*(?:\\\r?\n[\s]*)?(?:"([^"\r\n]+)"|<([^>\r\n]+)>)[\s]*\)"#).unwrap()
+    });
+    for capture in PROBE.captures_iter(bytes) {
+        let name = capture.get(1).or_else(|| capture.get(2))?.as_bytes();
+        names.insert(path_from_bytes(name.to_vec())?);
+    }
+    Some(())
+}
+
+fn default_header_search_paths(object: &Object<'_>, root: &Path) -> Vec<PathBuf> {
+    let language = if is_cpp_file(object.source) {
+        "c++"
+    } else {
+        "c"
+    };
+    let output = driver_command(object.driver)
+        .current_dir(root)
+        .args(super::preprocess_flags(&object.expanded_flags))
+        .args(["-E", "-v", "-o", "-", "-x", language, "-"])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output();
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .skip_while(|line| !line.ends_with("search starts here:"))
+        .skip(1)
+        .take_while(|line| *line != "End of search list.")
+        .filter_map(|line| line.strip_prefix(' '))
+        .map(|line| root.join(line))
+        .collect()
 }
 
 fn header_search_paths(object: &Object<'_>, root: &Path) -> BTreeSet<PathBuf> {
     let mut paths = BTreeSet::new();
-    let mut flags = object.flags.iter();
+    let command = driver_arguments(object.driver);
+    let mut flags = command.iter().skip(1).chain(object.expanded_flags.iter());
     while let Some(flag) = flags.next() {
         if let Some(dir) = ["-I", "-isystem", "-iquote", "-idirafter"]
             .iter()
@@ -133,6 +266,7 @@ fn alternate_headers(
     object: &Object<'_>,
     search_paths: &BTreeSet<PathBuf>,
     inputs: &BTreeSet<PathBuf>,
+    probes: &BTreeSet<PathBuf>,
     started: SystemTime,
 ) -> Option<BTreeSet<Vec<u8>>> {
     // A depfile gives the selected path, but omits both the include spelling
@@ -150,6 +284,7 @@ fn alternate_headers(
                 .take_while(move |parent| search_root.is_none_or(|root| parent.starts_with(root)))
                 .filter_map(|parent| path.strip_prefix(parent).ok())
         })
+        .chain(probes.iter().map(PathBuf::as_path))
         .collect::<BTreeSet<_>>();
 
     let directories = search_paths
@@ -161,14 +296,17 @@ fn alternate_headers(
     let mut directory_exists = BTreeMap::new();
     for dir in directories {
         for name in &names {
-            let parent = dir.join(name.parent()?);
+            let Some((parent, file)) = name.parent().zip(name.file_name()) else {
+                continue;
+            };
+            let parent = dir.join(parent);
             if !*directory_exists
                 .entry(parent.clone())
                 .or_insert_with(|| parent.is_dir())
             {
                 continue;
             }
-            let candidate = parent.join(name.file_name()?);
+            let candidate = parent.join(file);
             if inputs.contains(&candidate) {
                 continue;
             }
@@ -229,18 +367,20 @@ fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
     String::from_utf8(bytes).ok().map(PathBuf::from)
 }
 
-pub(super) fn library_inputs(flags: &[String], root: &Path) -> Vec<PathBuf> {
+pub(super) fn library_inputs(flags: &[String], root: &Path) -> (Vec<PathBuf>, Vec<FileState>) {
     let mut arguments = Vec::new();
     for flag in flags {
         if let Some(linker_flags) = flag.strip_prefix("-Wl,") {
-            arguments.extend(linker_flags.split(','));
+            arguments.extend(linker_flags.split(',').map(str::to_owned));
         } else {
-            arguments.push(flag.as_str());
+            arguments.push(flag.clone());
         }
     }
-    let mut flags = arguments.into_iter();
+    let (arguments, response_files) = expand_response_files(&arguments, root);
+    let mut flags = arguments.iter().map(String::as_str);
     let mut search_paths = Vec::new();
     let mut libraries = Vec::new();
+    let mut scripts = Vec::new();
     let mut inputs = BTreeSet::new();
     while let Some(flag) = flags.next() {
         if let Some(dir) = flag.strip_prefix("-L") {
@@ -258,12 +398,30 @@ pub(super) fn library_inputs(flags: &[String], root: &Path) -> Vec<PathBuf> {
             } else {
                 Some(library)
             });
+        } else if matches!(flag, "-T" | "--script") {
+            scripts.extend(flags.next());
+        } else if let Some(script) = flag
+            .strip_prefix("--script=")
+            .or_else(|| flag.strip_prefix("-T"))
+        {
+            scripts.push(script);
         } else if !flag.starts_with('-') && is_link_file(Path::new(flag)) {
             inputs.insert(root.join(flag));
         }
     }
     if let Some(paths) = std::env::var_os("LIBRARY_PATH") {
         search_paths.extend(std::env::split_paths(&paths).map(|dir| root.join(dir)));
+    }
+    for script in scripts {
+        inputs.insert(root.join(script));
+        if Path::new(script).is_relative() {
+            inputs.extend(
+                search_paths
+                    .iter()
+                    .map(|dir| dir.join(script))
+                    .filter(|path| path.is_file()),
+            );
+        }
     }
     for name in libraries {
         let names = match name.strip_prefix(':') {
@@ -282,7 +440,7 @@ pub(super) fn library_inputs(flags: &[String], root: &Path) -> Vec<PathBuf> {
             );
         }
     }
-    inputs.into_iter().collect()
+    (inputs.into_iter().collect(), response_files)
 }
 
 fn is_link_file(path: &Path) -> bool {

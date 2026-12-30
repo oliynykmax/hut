@@ -33,12 +33,12 @@ impl Flags {
 ///
 /// Flags are merged with *increasing* precedence (later overrides earlier):
 ///
-///   1. Package-level cflags/ldflags from each dependency (inherited)
+///   1. Package-level cflags from each dependency (inherited)
 ///   2. Project-level `BuildConfig` extra_cflags / extra_ldflags
 ///   3. Platform-conditional flags (matched against OS: "linux", "macos", "windows")
 ///   4. Per-target flags (matched against `target_name` or "*")
 ///   5. Include paths (from include resolution)
-///   6. Library paths + link libraries (from dep tree)
+///   6. Library paths and link libraries, then inherited dependency ldflags
 ///   7. Standard flags: -std, -O, -g, -Wall, -Wextra, -D defines,
 ///      sanitizers, -fPIC, -flto, -pthread
 ///
@@ -66,10 +66,9 @@ pub fn collect_flags(
     let mut cflags: Vec<String> = Vec::new();
     let mut ldflags: Vec<String> = Vec::new();
 
-    // ── 1. Dependency-inherited compiler / linker flags ──────────────────
+    // ── 1. Dependency-inherited compiler flags ──────────────────
     for dep in deps {
         cflags.extend(dep.cflags.clone());
-        ldflags.extend(dep.ldflags.clone());
     }
 
     // ── 2. Project-level extra flags ─────────────────────────────────────
@@ -130,6 +129,8 @@ pub fn collect_flags(
             }
         }
     }
+
+    ldflags.extend(deps.iter().flat_map(|dep| dep.ldflags.iter().cloned()));
 
     // ── 7. Standard flags ────────────────────────────────────────────────
     // Language standard (per-file, normalized)
@@ -212,7 +213,7 @@ pub fn collect_flags(
 /// `None` if the extension is ambiguous (header files, no extension).
 fn is_cpp_source(path: &std::path::Path) -> Option<bool> {
     match path.extension().and_then(|e| e.to_str()) {
-        Some("cpp" | "cxx" | "cc" | "C" | "c++" | "c++m" | "cppm") => Some(true),
+        _ if crate::builder::is_cpp_file(path) => Some(true),
         Some("c") | Some("i") => Some(false),
         _ => None,
     }
@@ -226,8 +227,7 @@ fn is_cpp_source(path: &std::path::Path) -> Option<bool> {
 fn normalize_std(std: &str, is_cpp: bool) -> String {
     let s = std.trim();
     // Already fully qualified
-    if s.starts_with("c++") || s.starts_with("gnu++") || s.starts_with("c") || s.starts_with("gnu")
-    {
+    if s.starts_with("c") || s.starts_with("gnu") || s.starts_with("iso9899:") {
         if s.starts_with("gnu") && is_cpp && !s.contains("++") {
             // "gnu17" in C++ context → "gnu++17"
             return format!("gnu++{}", &s[3..]);
