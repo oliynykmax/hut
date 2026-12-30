@@ -572,7 +572,7 @@ impl Selection {
                 return sources.to_vec();
             }
         }
-        vec!["src/**/*".into()]
+        Vec::new()
     }
 
     fn library_name(&self) -> String {

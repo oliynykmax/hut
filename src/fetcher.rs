@@ -519,29 +519,14 @@ pub(crate) fn expand_sources(
     root: &Path,
     patterns: &[String],
 ) -> HutResult<Vec<PathBuf>> {
-    let escaped_root = glob::Pattern::escape(&root.to_string_lossy());
-    let mut sources = BTreeSet::new();
-    for pattern in patterns {
-        let pattern = if Path::new(pattern).is_absolute() {
-            pattern.clone()
-        } else {
-            format!("{escaped_root}/{pattern}")
-        };
-        let matches = glob::glob(&pattern).map_err(|e| HutError::Build(e.to_string()))?;
-        for path in matches {
-            let path = path.map_err(|e| HutError::Build(e.to_string()))?;
-            if path.is_file() && crate::builder::is_source_file(&path) {
-                sources.insert(path);
-            }
-        }
-    }
+    let sources = crate::builder::collect_source_patterns(root, patterns)?;
     if sources.is_empty() {
         return Err(HutError::Build(format!(
             "No source files matched for {name}. Checked: {}",
             patterns.join(", ")
         )));
     }
-    Ok(sources.into_iter().collect())
+    Ok(sources)
 }
 
 pub(crate) fn compile_archive(

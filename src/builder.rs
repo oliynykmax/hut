@@ -175,6 +175,13 @@ pub fn collect_sources(config: &HutConfig, project_root: &Path) -> HutResult<Vec
     } else {
         &config.build.sources
     };
+    collect_source_patterns(project_root, patterns)
+}
+
+pub(crate) fn collect_source_patterns(
+    project_root: &Path,
+    patterns: &[String],
+) -> HutResult<Vec<PathBuf>> {
     let mut files = Vec::new();
     if patterns.is_empty() {
         let src = project_root.join("src");
