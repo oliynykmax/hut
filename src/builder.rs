@@ -144,7 +144,7 @@ fn is_c_file(path: &Path) -> bool {
     matches!(path.extension().and_then(|e| e.to_str()), Some("c"))
 }
 
-fn is_cpp_file(path: &Path) -> bool {
+pub fn is_cpp_file(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()),
         Some("cpp" | "cxx" | "cc" | "c++" | "C" | "c++m" | "cppm")
@@ -242,6 +242,25 @@ fn is_object_fresh(source: &Path, object: &Path) -> bool {
 // Hut build (the only build system)
 // ---------------------------------------------------------------------------
 
+pub fn compiler_drivers(preference: &str) -> HutResult<(String, String)> {
+    let compiler = detect_compiler(preference)?;
+    Ok((compiler.cc, compiler.cxx))
+}
+
+pub fn project_includes(config: &HutConfig, deps: &[ResolvedDependency], root: &Path) -> Vec<PathBuf> {
+    let mut includes = include::resolve_includes(deps, root);
+    for dir in config.package.includes.iter().chain(&config.build.include_dirs) {
+        includes.push(root.join(dir));
+    }
+    for dir in ["include", "src"] {
+        let path = root.join(dir);
+        if path.is_dir() && !includes.contains(&path) {
+            includes.push(path);
+        }
+    }
+    includes
+}
+
 fn build(
     config: &HutConfig,
     deps: &[ResolvedDependency],
@@ -249,18 +268,7 @@ fn build(
     release: bool,
     compiler: &Compiler,
 ) -> HutResult<()> {
-    // Resolve include paths
-    let include_paths = include::resolve_includes(deps, project_root);
-    let project_include = project_root.join("include");
-    let project_src = project_root.join("src");
-
-    let mut all_includes = include_paths.clone();
-    if project_include.exists() {
-        all_includes.push(project_include);
-    }
-    if project_src.exists() {
-        all_includes.push(project_src);
-    }
+    let all_includes = project_includes(config, deps, project_root);
 
     // Collect source files
     let sources = collect_sources(config, project_root)?;

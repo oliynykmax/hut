@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use colored::Colorize;
 
-use hut::builder::NAMED_COMPILERS;
+use hut::builder;
+use std::process::Command;
 use hut::config::HutConfig;
 use hut::error::{HutError, HutResult};
 
@@ -125,77 +126,37 @@ pub fn cmd_fmt(check: bool) -> HutResult<()> {
     Ok(())
 }
 
-/// 24. `hut lint` — lint C/C++ source files
-
 pub fn cmd_lint() -> HutResult<()> {
-    let (project_root, config) = project_root_and_config()?;
-    let compiler = config.build.compiler.as_str();
-
-    let cc = match compiler {
-        "auto" => NAMED_COMPILERS
-            .iter()
-            .copied()
-            .find(|cc| command_exists(cc))
-            .ok_or(HutError::NoCompiler)?,
-        "gcc" => ["gcc", "clang"]
-            .into_iter()
-            .find(|cc| command_exists(cc))
-            .ok_or(HutError::NoCompiler)?,
-        "ftlc" if !command_exists("ftlc") => return Err(HutError::FtlcUnavailable),
-        other => other,
-    };
-
-    let sources = hut::builder::collect_sources(&config, &project_root)?;
-
-    // Try clang-tidy first, fall back to compiler warnings
-    if command_exists("clang-tidy") {
-        println!("{} Running clang-tidy...", "→".dimmed());
-        for src in &sources {
-            print!("  {} ", "lint".green());
-            let status = std::process::Command::new("clang-tidy")
-                .arg("--allow-no-checks")
-                .arg(src)
-                .arg("--")
-                .arg("-std=c11")
-                .status()?;
-            if status.success() {
-                println!("{}", src.display());
-            } else {
-                println!("{} {}", "✗".red(), src.display());
-            }
-        }
-    } else {
-        println!(
-            "{} clang-tidy not found — using compiler warnings instead.",
-            "info:".dimmed()
+    let (root, config) = project_root_and_config()?;
+    let deps = super::helpers::resolve_project_dependencies(&config)?;
+    let (cc, cxx) = builder::compiler_drivers(&config.build.compiler)?;
+    let tidy = command_exists("clang-tidy");
+    let mut checked = 0;
+    let mut failed = 0;
+    let includes = builder::project_includes(&config, &deps, &root);
+    for src in builder::collect_sources(&config, &root)? {
+        let flags = hut::flags::collect_flags(
+            &config, &deps, &config.package.name, &includes, &src, false,
         );
-        println!("   Install clang-tidy: sudo apt install clang-tidy");
-        println!();
-
-        for src in &sources {
-            print!("  {} ", "lint".green());
-            let output = std::process::Command::new(cc)
-                .arg("-fsyntax-only")
-                .arg("-Wall")
-                .arg("-Wextra")
-                .arg("-Wpedantic")
-                .arg("-std=c11")
-                .arg(src)
-                .output()?;
-
-            if output.status.success() {
-                println!("{}", src.display());
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                println!("{} {}", "✗".red(), src.display());
-                for line in stderr.lines().take(10) {
-                    eprintln!("    {}", line);
-                }
-            }
+        let mut cmd = if tidy {
+            let mut cmd = Command::new("clang-tidy");
+            cmd.arg("--allow-no-checks").arg(&src).arg("--");
+            cmd
+        } else {
+            let mut cmd = Command::new(if builder::is_cpp_file(&src) { &cxx } else { &cc });
+            cmd.args(["-fsyntax-only", "-Wall", "-Wextra", "-Wpedantic"]).arg(&src);
+            cmd
+        };
+        println!("  {} {}", "lint".green(), src.display());
+        checked += 1;
+        if !cmd.args(flags.cflags).status()?.success() {
+            failed += 1;
         }
     }
-
-    println!("{} Linted {} source file(s).", "✓".green(), sources.len());
+    if failed != 0 {
+        return Err(HutError::Other(format!("Lint failed for {failed} of {checked} files")));
+    }
+    println!("{} Linted {checked} source file(s).", "✓".green());
     Ok(())
 }
 
