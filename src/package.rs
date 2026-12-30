@@ -66,17 +66,53 @@ pub fn default_includes() -> Vec<String> {
     vec!["include".to_string()]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuildKind {
+    #[default]
+    Executable,
+    #[serde(rename = "staticlib", alias = "static", alias = "library")]
+    StaticLib,
+    #[serde(rename = "sharedlib", alias = "shared", alias = "dylib")]
+    SharedLib,
+}
+
+fn parse_opt_level<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Level {
+        Name(String),
+        Number(u8),
+    }
+    let level = match Level::deserialize(deserializer)? {
+        Level::Name(name) => name,
+        Level::Number(n) => n.to_string(),
+    };
+    match level.as_str() {
+        "0" | "1" | "2" | "3" | "s" | "fast" | "g" | "z" => Ok(level),
+        _ => Err(serde::de::Error::custom("invalid optimization level")),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildConfig {
+    #[serde(default)]
+    pub kind: BuildKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    #[serde(default, alias = "include-dirs", skip_serializing_if = "Vec::is_empty")]
+    pub include_dirs: Vec<String>,
     /// C standard: "c11", "c17", "c23", etc.
     #[serde(default = "default_c_standard")]
+    #[serde(alias = "c-standard")]
     pub c_standard: String,
 
     /// C++ standard: "c++17", "c++20", "c++23", etc.
+    #[serde(alias = "cpp-standard")]
     pub cpp_standard: Option<String>,
 
     /// Optimization level: "0", "1", "2", "3", "s", "fast"
-    #[serde(default = "default_opt_level")]
+    #[serde(default = "default_opt_level", alias = "opt-level", deserialize_with = "parse_opt_level")]
     pub opt_level: String,
 
     /// Debug symbols
@@ -89,10 +125,12 @@ pub struct BuildConfig {
 
     /// Extra compiler flags
     #[serde(default)]
+    #[serde(alias = "extra-cflags")]
     pub extra_cflags: Vec<String>,
 
     /// Extra linker flags
     #[serde(default)]
+    #[serde(alias = "extra-ldflags")]
     pub extra_ldflags: Vec<String>,
 
     /// Defines
@@ -101,10 +139,12 @@ pub struct BuildConfig {
 
     /// Per-target compiler flags (key = target name or "*" for all)
     #[serde(default)]
+    #[serde(alias = "target-cflags")]
     pub target_cflags: BTreeMap<String, Vec<String>>,
 
     /// Per-target linker flags
     #[serde(default)]
+    #[serde(alias = "target-ldflags")]
     pub target_ldflags: BTreeMap<String, Vec<String>>,
 
     /// Platform-conditional overrides
@@ -148,6 +188,9 @@ fn default_compiler() -> String {
 impl Default for BuildConfig {
     fn default() -> Self {
         BuildConfig {
+            kind: BuildKind::default(),
+            sources: Vec::new(),
+            include_dirs: Vec::new(),
             c_standard: default_c_standard(),
             cpp_standard: None,
             opt_level: default_opt_level(),
@@ -180,6 +223,8 @@ pub struct PlatformBuildConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibraryTarget {
     pub name: String,
+    #[serde(default)]
+    pub sources: Vec<String>,
     /// "static" or "shared"
     #[serde(default = "default_lib_type")]
     pub lib_type: String,
@@ -321,6 +366,7 @@ mod tests {
     fn test_library_target_defaults() {
         let lib = LibraryTarget {
             name: "my_shared".into(),
+            sources: vec![],
             lib_type: "shared".into(),
         };
         assert_eq!(lib.lib_type, "shared");
@@ -575,6 +621,7 @@ framework = "unity"
             compiler: "clang".into(),
             lto: true,
             pic: true,
+            ..BuildConfig::default()
         };
 
         assert_eq!(bc.c_standard, "c11");

@@ -292,6 +292,9 @@ mod tests {
             build: BuildConfig::default(),
             scripts: BTreeMap::new(),
             workspace: WorkspaceConfig::default(),
+            libraries: Vec::new(),
+            executables: Vec::new(),
+            tests: Vec::new(),
         }
     }
 

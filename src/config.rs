@@ -10,9 +10,9 @@ pub struct HutConfig {
     pub package: PackageMeta,
     #[serde(default)]
     pub dependencies: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, alias = "build-dependencies")]
     pub build_dependencies: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, alias = "dev-dependencies", alias = "test-dependencies", alias = "dev_dependencies")]
     pub test_dependencies: BTreeMap<String, String>,
     #[serde(default)]
     pub build: crate::package::BuildConfig,
@@ -21,6 +21,12 @@ pub struct HutConfig {
     /// Workspace members
     #[serde(default)]
     pub workspace: WorkspaceConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub libraries: Vec<crate::package::LibraryTarget>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executables: Vec<crate::package::ExecutableTarget>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<crate::package::TestTarget>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +107,9 @@ impl HutConfig {
             build: crate::package::BuildConfig::default(),
             scripts: BTreeMap::new(),
             workspace: WorkspaceConfig::default(),
+            libraries: Vec::new(),
+            executables: Vec::new(),
+            tests: Vec::new(),
         }
     }
 }
@@ -355,4 +364,9 @@ sources = ["verify.c"]
 "#).unwrap();
     assert_eq!(config.build.opt_level, "3");
     assert!(config.test_dependencies.contains_key("harness"));
+    assert_eq!(config.build.kind, crate::package::BuildKind::StaticLib);
+    assert_eq!(config.build.sources, ["lib/*.c"]);
+    assert_eq!(config.build.include_dirs, ["headers"]);
+    assert_eq!(config.executables[0].name, "demo");
+    assert_eq!(config.tests[0].name, "smoke");
 }
