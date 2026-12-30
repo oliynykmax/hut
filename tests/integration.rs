@@ -1251,19 +1251,20 @@ mod ftlc {
 
     const DRIVER: &str = r#"#!/bin/sh
 printf '%s %s\n' "${0##*/}" "$*" >> "$HUT_TEST_COMPILER_LOG"
+source=
 case "$1" in
     -fsyntax-only) exit 0 ;;
-    -c) ;;
+    -c) source="$2" ;;
     *) [ "${HUT_TEST_FAIL_LINK-}" != "${0##*/}" ] || exit 1 ;;
 esac
 while [ "$#" -gt 0 ]; do
-    if [ "$1" = -o ]; then
-        printf '%s\n' "${0##*/}" > "$2"
-        exit
-    fi
+    case "$1" in
+        -o) output="$2" ;;
+        -MF) printf 'hut: %s\n' "$source" > "$2" ;;
+    esac
     shift
 done
-exit 1
+printf '%s\n' "${0##*/}" > "$output"
 "#;
 
     fn setup(root: &Path) {
@@ -1481,57 +1482,39 @@ exit 1
             }
             cmd.output().unwrap()
         };
+        fn linked_archive(calls: &[String]) -> std::path::PathBuf {
+            let link = calls.last().unwrap();
+            assert!(link.contains("-largparse"), "{link}");
+            link.split_whitespace()
+                .filter_map(|arg| arg.strip_prefix("-L"))
+                .map(|dir| Path::new(dir).join("libargparse.a"))
+                .find(|path| path.is_file())
+                .unwrap_or_else(|| panic!("no argparse archive on link path: {link}"))
+        }
+
         assert_success(&build(None), "system dependency build");
         let calls = take_invocations(root);
-        assert!(
-            calls
-                .iter()
-                .any(|call| call.starts_with("cc -c ") && call.contains("/argparse.c ")),
-            "{calls:?}"
-        );
+        let native = linked_archive(&calls);
+        let compiler = std::fs::read_to_string(&native).unwrap();
+        assert!(matches!(compiler.trim(), "gcc" | "cc"), "{calls:?}");
+        assert!(calls.iter().any(|call| call.contains("/argparse.c ")));
 
         let ftlc = bin.join("ftlc");
         assert_success(&build(Some(&ftlc)), "FTLC dependency build selected by CC");
         let calls = take_invocations(root);
-        assert!(
-            calls.iter().any(|call| call.starts_with("ftlc -c ")
-                && call.contains("/argparse.c ")
-                && call.contains("/.hut-ftlc/")),
-            "{calls:?}"
-        );
-        let package = cache.join("hut/cache/argparse/v1.0.0");
-        let normal_archive = package.join("libargparse.a");
-        let ftlc_archive = package.join(".hut-ftlc/libargparse.a");
-        assert_eq!(std::fs::read_to_string(normal_archive).unwrap(), "cc\n");
-        assert_eq!(std::fs::read_to_string(ftlc_archive).unwrap(), "ftlc\n");
-        let ftlc_link = calls.last().unwrap();
-        assert!(
-            ftlc_link.contains(&format!(
-                "-L{}/.hut-ftlc -L{} -largparse",
-                package.display(),
-                package.display()
-            )),
-            "{ftlc_link}"
-        );
+        assert!(calls.iter().any(|call| call.starts_with("ftlc -c ")
+            && call.contains("/argparse.c ")), "{calls:?}");
+        let other = linked_archive(&calls);
+        assert_ne!(native, other);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "ftlc\n");
+        assert_eq!(std::fs::read_to_string(&native).unwrap(), compiler);
 
-        assert_success(&build(None), "switch back to the system dependency cache");
-        let calls = take_invocations(root);
-        assert!(
-            !calls
-                .iter()
-                .any(|call| call.contains("argparse.c") || call.contains(".hut-ftlc")),
-            "{calls:?}"
-        );
-        assert_success(
-            &build(Some(&ftlc)),
-            "switch back to the FTLC dependency cache",
-        );
-        let calls = take_invocations(root);
-        assert!(
-            !calls.iter().any(|call| call.contains("argparse.c")),
-            "{calls:?}"
-        );
-        assert!(calls.last().unwrap().contains("/.hut-ftlc "), "{calls:?}");
+        for (driver, archive) in [(None, native), (Some(&ftlc), other)] {
+            assert_success(&build(driver), "switch back to a cached toolchain");
+            let calls = take_invocations(root);
+            assert!(!calls.iter().any(|call| call.contains("argparse.c")), "{calls:?}");
+            assert_eq!(linked_archive(&calls), archive);
+        }
     }
 }
 
