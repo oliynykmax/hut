@@ -1,14 +1,16 @@
 // ── cmd_fmt, cmd_lint, cmd_clean ──────────────────────────────────────────────────────────
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use colored::Colorize;
+use walkdir::WalkDir;
 
 use hut::builder;
 use hut::config::HutConfig;
 use hut::error::{HutError, HutResult};
 use hut::targets::project_targets;
-use std::process::Command;
 
 use crate::commands::{command_exists, find_project_root};
 
@@ -29,6 +31,59 @@ fn project_root_and_config() -> HutResult<(PathBuf, HutConfig)> {
     Ok((cwd, HutConfig::default_template(&name)))
 }
 
+fn formatting_files(project_root: &Path, config: &HutConfig) -> HutResult<BTreeSet<PathBuf>> {
+    let project_root = project_root.canonicalize()?;
+    let generated = ["target", ".hut", ".git"].map(|dir| project_root.join(dir));
+    let is_generated = |path: &Path| generated.iter().any(|dir| path.starts_with(dir));
+
+    let mut candidates = Vec::new();
+    for target in project_targets(config)? {
+        candidates.extend(builder::collect_sources(
+            &target.config_for(config),
+            &project_root,
+        )?);
+    }
+
+    let include_dirs: BTreeSet<_> = ["include", "src"]
+        .into_iter()
+        .chain(config.build.include_dirs.iter().map(String::as_str))
+        .chain(config.package.includes.iter().map(String::as_str))
+        .map(|dir| project_root.join(dir))
+        .collect();
+    for dir in include_dirs {
+        if is_generated(&dir) || !dir.is_dir() {
+            continue;
+        }
+        let dir = dir.canonicalize()?;
+        for entry in WalkDir::new(dir)
+            .into_iter()
+            .filter_entry(|entry| !is_generated(entry.path()))
+        {
+            let entry =
+                entry.map_err(|error| HutError::Other(format!("Cannot scan headers: {error}")))?;
+            let path = entry.path();
+            if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("h" | "H" | "hh" | "hpp" | "hxx" | "h++")
+            ) && path.is_file()
+            {
+                candidates.push(entry.into_path());
+            }
+        }
+    }
+
+    let mut files = BTreeSet::new();
+    for path in candidates {
+        if !is_generated(&path) {
+            let path = path.canonicalize()?;
+            if !is_generated(&path) {
+                files.insert(path);
+            }
+        }
+    }
+    Ok(files)
+}
+
 pub fn cmd_fmt(check: bool) -> HutResult<()> {
     if !command_exists("clang-format") {
         return Err(HutError::Other(
@@ -37,85 +92,48 @@ pub fn cmd_fmt(check: bool) -> HutResult<()> {
     }
 
     let (project_root, config) = project_root_and_config()?;
-
-    let mut files = Vec::new();
-    for target in project_targets(&config)? {
-        files.extend(builder::collect_sources(
-            &target.config_for(&config),
-            &project_root,
-        )?);
-    }
-
-    // Also format headers in include dirs
-    for inc in &["include", "src"] {
-        let dir = project_root.join(inc);
-        if dir.exists() {
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() {
-                        if let Some(ext) = path.extension() {
-                            if ext == "h" || ext == "hpp" || ext == "hxx" {
-                                files.push(path);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    files.sort();
-    files.dedup();
-
+    let files = formatting_files(&project_root, &config)?;
     if files.is_empty() {
         println!("{} No C/C++ source files found.", "info:".dimmed());
         return Ok(());
     }
 
-    if check {
+    let flags: &[&str] = if check {
         println!("{} Checking formatting...", "→".dimmed());
-        let mut failed = Vec::new();
-        for file in &files {
-            let output = std::process::Command::new("clang-format")
-                .args(["--dry-run", "--Werror"])
-                .arg(file)
-                .output()?;
-            if !output.status.success() {
-                failed.push(file.clone());
-            }
-        }
-        if failed.is_empty() {
-            println!(
-                "{} All {} file(s) are properly formatted.",
-                "✓".green(),
-                files.len()
-            );
-        } else {
-            for f in &failed {
-                eprintln!("  {} {}", "M".red(), f.display());
-            }
-            return Err(HutError::Other(format!(
-                "{} file(s) need formatting. Run `hut fmt` to fix.",
-                failed.len()
-            )));
-        }
+        &["--dry-run", "--Werror"]
     } else {
-        for file in &files {
-            print!("{} {}", "fmt".green(), file.display());
-            let output = std::process::Command::new("clang-format")
-                .arg("-i")
-                .arg(file)
-                .output()?;
-            if output.status.success() {
-                println!();
-            } else {
-                println!("  {} failed", "✗".red());
-            }
+        &["-i"]
+    };
+    let mut failed = 0;
+    for file in &files {
+        if !check {
+            println!("{} {}", "fmt".green(), file.display());
         }
-        println!("{} Formatted {} file(s).", "✓".green(), files.len());
+        let status = Command::new("clang-format")
+            .args(flags)
+            .arg(file)
+            .status()?;
+        if !status.success() {
+            eprintln!("  {} {}", "✗".red(), file.display());
+            failed += 1;
+        }
     }
 
+    if failed != 0 {
+        return Err(HutError::Other(format!(
+            "clang-format failed for {failed} of {} files.",
+            files.len()
+        )));
+    }
+    if check {
+        println!(
+            "{} All {} file(s) are properly formatted.",
+            "✓".green(),
+            files.len()
+        );
+    } else {
+        println!("{} Formatted {} file(s).", "✓".green(), files.len());
+    }
     Ok(())
 }
 

@@ -1,0 +1,190 @@
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use tempfile::tempdir;
+
+const PACKAGE: &str = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+const UNFORMATTED: &str = "int   value( void );\n";
+
+fn write(root: &Path, path: &str, content: &str) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+fn hut(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hut"))
+        .args(args)
+        .current_dir(root)
+        .env_remove("CC")
+        .env_remove("CXX")
+        .output()
+        .unwrap()
+}
+
+#[track_caller]
+fn succeeded(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[track_caller]
+fn failed(output: Output) -> String {
+    assert!(!output.status.success(), "{output:?}");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+fn has_clang_format() -> bool {
+    Command::new("clang-format")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn check_create_collisions(template: &str, paths: &[&str]) {
+    for conflict in paths {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let original = "original user file\n";
+        write(root, conflict, original);
+
+        let output = hut(root, &["create", template]);
+        assert_eq!(
+            fs::read_to_string(root.join(conflict)).unwrap(),
+            original,
+            "create {template} overwrote {conflict}"
+        );
+        let stderr = failed(output);
+        assert!(stderr.contains(conflict), "{stderr}");
+        for other in paths.iter().filter(|other| *other != conflict) {
+            assert!(
+                !root.join(other).exists(),
+                "create {template} wrote {other} despite {conflict}"
+            );
+        }
+    }
+}
+
+#[test]
+fn create_app_refuses_collisions_before_writing() {
+    check_create_collisions("app", &["src/main.c", "hut.toml"]);
+}
+
+#[test]
+fn create_raylib_game_refuses_collisions_before_writing() {
+    check_create_collisions("raylib-game", &["src/main.c", "hut.toml"]);
+}
+
+#[test]
+fn create_lib_refuses_collisions_before_writing() {
+    check_create_collisions("lib", &["src/mylib.c", "include/mylib.h", "hut.toml"]);
+}
+
+#[test]
+fn init_uses_the_nested_directory_basename() {
+    let dir = tempdir().unwrap();
+    succeeded(hut(dir.path(), &["init", "apps/demo"]));
+    let root = dir.path().join("apps/demo");
+    let stdout = succeeded(hut(&root, &["run"]));
+    assert!(stdout.contains("Hello from demo!"), "{stdout}");
+}
+
+#[test]
+fn init_keeps_an_existing_cpp_entry_point() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("demo");
+    let file = "src/app/start.cc";
+    let source = "#include <cstdio>\nint main() { std::puts(\"existing entry point\"); }\n";
+    write(&root, file, source);
+    succeeded(hut(&root, &["init"]));
+
+    assert!(!root.join("src/main.c").exists());
+    assert!(!root.join("src/main.cpp").exists());
+    assert_eq!(fs::read_to_string(root.join(file)).unwrap(), source);
+    let stdout = succeeded(hut(&root, &["run"]));
+    assert!(stdout.contains("existing entry point"), "{stdout}");
+}
+
+#[test]
+fn discovered_tests_exclude_the_noexcept_project_entry_point() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(root, "hut.toml", PACKAGE);
+    write(root, "src/main.cpp", "int main() noexcept { return 0; }\n");
+    write(root, "src/value.cpp", "int value() { return 42; }\n");
+    write(
+        root,
+        "tests/check.cpp",
+        "int value();\nint main() { return value() != 42; }\n",
+    );
+
+    let stdout = succeeded(hut(root, &["test"]));
+    assert!(stdout.contains("tests/check.cpp"), "{stdout}");
+}
+
+#[test]
+fn fmt_fails_and_reports_invalid_clang_format_configuration() {
+    if !has_clang_format() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(root, "hut.toml", PACKAGE);
+    write(root, "src/main.c", "int main(void) { return 0; }\n");
+    write(root, ".clang-format", "HutInvalidFormattingOption: true\n");
+
+    for args in [&["fmt"][..], &["fmt", "--check"][..]] {
+        let stderr = failed(hut(root, args));
+        assert!(stderr.contains("HutInvalidFormattingOption"), "{stderr}");
+    }
+}
+
+#[test]
+fn fmt_checks_and_formats_nested_project_headers() {
+    if !has_clang_format() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "hut.toml",
+        &format!(
+            "{PACKAGE}includes = [\"api\"]\n[build]\nsources = [\".\"]\ninclude-dirs = [\"headers\"]\n"
+        ),
+    );
+    write(root, ".clang-format", "BasedOnStyle: LLVM\n");
+    let headers = [
+        "include/sub/default.h",
+        "src/sub/local.hpp",
+        "api/sub/public.hxx",
+        "headers/sub/configured.hh",
+    ];
+    let generated = [
+        "target/debug/generated.h",
+        ".hut/patches/pkg/header.h",
+        "target/debug/generated.c",
+    ];
+    for path in headers.iter().chain(&generated) {
+        write(root, path, UNFORMATTED);
+    }
+
+    let stderr = failed(hut(root, &["fmt", "--check"]));
+    for path in headers {
+        assert!(stderr.contains(path), "{stderr}");
+    }
+    succeeded(hut(root, &["fmt"]));
+    succeeded(hut(root, &["fmt", "--check"]));
+    for path in headers {
+        assert_ne!(fs::read_to_string(root.join(path)).unwrap(), UNFORMATTED);
+    }
+    for path in generated {
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), UNFORMATTED);
+    }
+}

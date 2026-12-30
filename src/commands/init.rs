@@ -1,37 +1,25 @@
 // ── cmd_init ──────────────────────────────────────────────────────────────
 
+use std::fs::{self, File};
+use std::io::{BufRead, ErrorKind, IsTerminal, Write};
 
 use colored::Colorize;
 
+use hut::builder;
 use hut::config::HutConfig;
 use hut::error::HutResult;
+use hut::targets::source_defines_main;
 
-use crate::commands::{
-    HELLO_WORLD_C, HELLO_WORLD_CPP, available_compilers,
-};
+use crate::commands::{HELLO_WORLD_C, HELLO_WORLD_CPP, available_compilers};
 
 pub fn cmd_init(name: Option<String>) -> HutResult<()> {
-    use std::io::{BufRead, IsTerminal, Write};
-
-    let project_name = name
-        .as_deref()
-        .filter(|n| *n != "." && *n != "./")
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-                .unwrap_or_else(|| "my-project".to_string())
-        });
-
-    // If a project name was explicitly provided, create the directory and use it
-    let project_dir = if let Some(ref dir_name) = name {
-        let dir = std::env::current_dir()?.join(dir_name);
-        std::fs::create_dir_all(&dir)?;
-        dir
-    } else {
-        std::env::current_dir()?
-    };
+    let project_dir = std::env::current_dir()?.join(name.as_deref().unwrap_or("."));
+    fs::create_dir_all(&project_dir)?;
+    let project_dir = project_dir.canonicalize()?;
+    let project_name = project_dir
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| "my-project".into());
 
     let config_path = project_dir.join("hut.toml");
     if config_path.exists() {
@@ -92,30 +80,38 @@ pub fn cmd_init(name: Option<String>) -> HutResult<()> {
         println!();
     }
 
+    let mut has_entry_point = false;
+    for source in builder::collect_sources(&config, &project_dir)? {
+        if source_defines_main(&source)? {
+            has_entry_point = true;
+            break;
+        }
+    }
+
     config.save(&config_path)?;
     println!("{} {}", "Created".green().bold(), config_path.display());
 
-    // Create src/ directory and a hello-world main.c (or main.cpp)
-    let src_dir = project_dir.join("src");
-    std::fs::create_dir_all(&src_dir)?;
-
-    let is_cpp = config.package.language == "c++";
-    let source_ext = if is_cpp { "cpp" } else { "c" };
-    let source_path = src_dir.join(format!("main.{}", source_ext));
-
-    if !source_path.exists() {
-        let template = if is_cpp {
-            HELLO_WORLD_CPP
+    if !has_entry_point {
+        let src_dir = project_dir.join("src");
+        fs::create_dir_all(&src_dir)?;
+        let (source_ext, template) = if config.package.language == "c++" {
+            ("cpp", HELLO_WORLD_CPP)
         } else {
-            HELLO_WORLD_C
+            ("c", HELLO_WORLD_C)
         };
-        let source = template.replace("{NAME}", &project_name);
-        std::fs::write(&source_path, &source)?;
-        println!(
-            "{} src/main.{} (hello world)",
-            "Created".green().bold(),
-            source_ext
-        );
+        let source_path = src_dir.join(format!("main.{source_ext}"));
+        match File::create_new(source_path) {
+            Ok(mut file) => {
+                let source = template.replace("{NAME}", &project_name);
+                file.write_all(source.as_bytes())?;
+                println!(
+                    "{} src/main.{source_ext} (hello world)",
+                    "Created".green().bold()
+                );
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
     }
 
     // Create a basic .gitignore
