@@ -58,6 +58,7 @@ pub fn cmd_workspace(sub: WorkspaceCommand) -> HutResult<()> {
                 return Ok(());
             }
 
+            let mut failures = 0;
             for member in &config.workspace.members {
                 let member_dir = root_dir.join(member);
                 println!(
@@ -74,6 +75,7 @@ pub fn cmd_workspace(sub: WorkspaceCommand) -> HutResult<()> {
 
                 match status {
                     Ok(s) if !s.success() => {
+                        failures += 1;
                         eprintln!(
                             "  {} Command failed in {} with exit code {}",
                             "✗".red(),
@@ -82,10 +84,16 @@ pub fn cmd_workspace(sub: WorkspaceCommand) -> HutResult<()> {
                         );
                     }
                     Err(e) => {
+                        failures += 1;
                         eprintln!("  {} Failed to run in {}: {}", "✗".red(), member, e);
                     }
                     _ => {}
                 }
+            }
+            if failures > 0 {
+                return Err(HutError::Other(format!(
+                    "Command failed in {failures} workspace member(s)"
+                )));
             }
         }
     }

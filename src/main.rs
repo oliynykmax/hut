@@ -25,9 +25,34 @@ use commands::{
 };
 
 fn main() {
-    let cli = Cli::parse();
+    if let Err(e) = run(Cli::parse().command) {
+        eprintln!("{} {}", "error:".red().bold(), e);
+        std::process::exit(1);
+    }
+}
 
-    let result = match cli.command {
+fn run(command: Commands) -> hut::HutResult<()> {
+    if matches!(
+        command,
+        Commands::Build { .. }
+            | Commands::Run { .. }
+            | Commands::Dev
+            | Commands::Test
+            | Commands::Install
+            | Commands::Add { .. }
+            | Commands::Remove { .. }
+            | Commands::Update { .. }
+            | Commands::Outdated
+            | Commands::Patch { .. }
+            | Commands::Info
+            | Commands::Lint
+            | Commands::Fmt { .. }
+    ) && let Ok(root) = commands::find_project_root()
+    {
+        std::env::set_current_dir(root)?;
+    }
+
+    match command {
         Commands::Init { name } => cmd_init(name),
         Commands::Create { template } => cmd_create(&template),
         Commands::Install => cmd_install(),
@@ -57,10 +82,5 @@ fn main() {
         Commands::Fmt { check } => cmd_fmt(check),
         Commands::Lint => cmd_lint(),
         Commands::Clean => cmd_clean(),
-    };
-
-    if let Err(e) = result {
-        eprintln!("{} {}", "error:".red().bold(), e);
-        std::process::exit(1);
     }
 }

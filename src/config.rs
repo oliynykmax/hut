@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::error::HutResult;
+use crate::error::{HutError, HutResult};
+use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 /// hut.toml — project manifest
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -12,7 +13,12 @@ pub struct HutConfig {
     pub dependencies: BTreeMap<String, String>,
     #[serde(default, alias = "build-dependencies")]
     pub build_dependencies: BTreeMap<String, String>,
-    #[serde(default, alias = "dev-dependencies", alias = "test-dependencies", alias = "dev_dependencies")]
+    #[serde(
+        default,
+        alias = "dev-dependencies",
+        alias = "test-dependencies",
+        alias = "dev_dependencies"
+    )]
     pub test_dependencies: BTreeMap<String, String>,
     #[serde(default)]
     pub build: crate::package::BuildConfig,
@@ -70,7 +76,29 @@ impl HutConfig {
     }
 
     pub fn save(&self, path: &Path) -> HutResult<()> {
-        let content = toml::to_string_pretty(self)?;
+        let content = if path.try_exists()? {
+            let original = std::fs::read_to_string(path)?;
+            let previous: Self = toml::from_str(&original)?;
+            let mut document = original
+                .parse::<DocumentMut>()
+                .map_err(|error| HutError::Config(error.to_string()))?;
+            let before = toml::Table::try_from(&previous)?;
+            let after = toml::Table::try_from(self)?;
+            if before == after {
+                return Ok(());
+            }
+            update_table(document.as_table_mut(), &before, &after, "")?;
+            let edited = document.to_string();
+            let check: Self = toml::from_str(&edited)?;
+            if toml::Table::try_from(check)? != after {
+                return Err(HutError::Config(
+                    "Could not preserve the manifest while saving changes".into(),
+                ));
+            }
+            edited
+        } else {
+            toml::to_string_pretty(self)?
+        };
         std::fs::write(path, content)?;
         Ok(())
     }
@@ -112,6 +140,74 @@ impl HutConfig {
             tests: Vec::new(),
         }
     }
+}
+
+fn manifest_key(table: &dyn TableLike, section: &str, key: &str) -> String {
+    if section.is_empty() && key == "test_dependencies" {
+        for alias in ["dev-dependencies", "dev_dependencies", "test-dependencies"] {
+            if table.contains_key(alias) {
+                return alias.into();
+            }
+        }
+    }
+    if section == "build" || (section.is_empty() && key == "build_dependencies") {
+        let dashed = key.replace('_', "-");
+        if table.contains_key(&dashed) {
+            return dashed;
+        }
+    }
+    key.into()
+}
+
+fn update_table(
+    table: &mut dyn TableLike,
+    before: &toml::Table,
+    after: &toml::Table,
+    section: &str,
+) -> HutResult<()> {
+    for key in before.keys().filter(|k| !after.contains_key(*k)) {
+        table.remove(&manifest_key(table, section, key));
+    }
+    for (key, value) in after {
+        let old = before.get(key);
+        if old == Some(value) {
+            continue;
+        }
+        let name = manifest_key(table, section, key);
+        if let (Some(toml::Value::Table(prev)), toml::Value::Table(next)) = (old, value) {
+            if !table.contains_key(&name) {
+                table.insert(&name, Item::Table(Table::new()));
+            }
+            let child = table
+                .get_mut(&name)
+                .and_then(Item::as_table_like_mut)
+                .ok_or_else(|| HutError::Config(format!("Expected {name} to be a table")))?;
+            update_table(child, prev, next, key)?;
+            continue;
+        }
+        let mut replacement = value
+            .serialize(toml_edit::ser::ValueSerializer::new())
+            .map_err(|error| HutError::Config(error.to_string()))?;
+        if let Some(current) = table.get_mut(&name).and_then(Item::as_value_mut) {
+            if let (Some(array), Some(values), Some(previous), Some(next)) = (
+                current.as_array_mut(),
+                replacement.as_array(),
+                old.and_then(toml::Value::as_array),
+                value.as_array(),
+            ) && next.starts_with(previous)
+            {
+                for item in values.iter().skip(previous.len()) {
+                    array.push(item.clone());
+                }
+                continue;
+            }
+            *replacement.decor_mut() = current.decor().clone();
+            *current = replacement;
+        } else {
+            table.insert(&name, Item::Value(replacement));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -344,7 +440,8 @@ version = "1.0"
 
 #[test]
 fn documented_build_options_and_targets() {
-    let config: HutConfig = toml::from_str(r#"
+    let config: HutConfig = toml::from_str(
+        r#"
 [package]
 name = "demo"
 version = "1.0"
@@ -361,7 +458,9 @@ sources = ["app.c"]
 [[tests]]
 name = "smoke"
 sources = ["verify.c"]
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     assert_eq!(config.build.opt_level, "3");
     assert!(config.test_dependencies.contains_key("harness"));
     assert_eq!(config.build.kind, crate::package::BuildKind::StaticLib);
