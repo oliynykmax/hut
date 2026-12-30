@@ -7,6 +7,7 @@ use colored::Colorize;
 use crate::commands::packages_dir;
 use hut::config::HutConfig;
 use hut::error::{HutError, HutResult};
+use hut::fetcher::package_cache_dir;
 
 pub fn cmd_link(path: Option<&str>) -> HutResult<()> {
     let link_path = path
@@ -28,26 +29,23 @@ pub fn cmd_link(path: Option<&str>) -> HutResult<()> {
     let pkg_config = HutConfig::load(&hut_toml)?;
     let pkg_name = &pkg_config.package.name;
 
-    // Create symlink in ~/.hut/packages/<name>/linked
-    let link_target = packages_dir().join(pkg_name).join("linked");
-    if let Some(parent) = link_target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    // Remove old link if it exists
-    if link_target.exists() || link_target.is_symlink() {
-        let _ = std::fs::remove_file(&link_target);
-    }
+    let package_dir = package_cache_dir(&packages_dir(), pkg_name)?;
+    std::fs::create_dir_all(&package_dir)?;
+    let link_target = package_dir.join("linked");
+    let stage = tempfile::tempdir_in(&package_dir)?;
+    let staged_link = stage.path().join("linked");
 
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(&link_path, &link_target)?;
+        std::os::unix::fs::symlink(&link_path, &staged_link)?;
     }
     #[cfg(not(unix))]
     {
         // On non-Unix, store the path in a file
-        std::fs::write(&link_target, link_path.to_string_lossy().as_bytes())?;
+        std::fs::write(&staged_link, link_path.to_string_lossy().as_bytes())?;
     }
+
+    std::fs::rename(staged_link, &link_target)?;
 
     println!(
         "{} {} → {}",
@@ -62,7 +60,7 @@ pub fn cmd_link(path: Option<&str>) -> HutResult<()> {
 /// 13. `hut unlink <pkg>`
 
 pub fn cmd_unlink(pkg: &str) -> HutResult<()> {
-    let link_target = packages_dir().join(pkg).join("linked");
+    let link_target = package_cache_dir(&packages_dir(), pkg)?.join("linked");
 
     if !link_target.exists() && !link_target.is_symlink() {
         eprintln!(

@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::error::HutResult;
+use crate::error::{HutError, HutResult};
+
+pub const CURRENT_LOCK_VERSION: u32 = 2;
 
 /// hut.lock — pinned dependency versions + integrity hashes
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,9 +17,11 @@ pub struct Lockfile {
 pub struct LockedPackage {
     pub name: String,
     pub version: String,
-    /// Git commit SHA
+    /// Git commit ID, or "link" for a local override.
+    #[serde(default)]
     pub source: String,
     /// SHA-256 of the package contents
+    #[serde(default)]
     pub integrity: String,
     /// Resolved URL
     pub resolved: String,
@@ -26,10 +30,16 @@ pub struct LockedPackage {
     pub dependencies: BTreeMap<String, String>,
 }
 
+impl LockedPackage {
+    pub fn is_link(&self) -> bool {
+        self.source == "link"
+    }
+}
+
 impl Lockfile {
     pub fn new() -> Self {
         Lockfile {
-            version: 1,
+            version: CURRENT_LOCK_VERSION,
             packages: BTreeMap::new(),
         }
     }
@@ -40,12 +50,25 @@ impl Lockfile {
         }
         let content = std::fs::read_to_string(path)?;
         let lockfile: Lockfile = toml::from_str(&content)?;
+        if !matches!(lockfile.version, 1 | CURRENT_LOCK_VERSION) {
+            return Err(HutError::Config(format!(
+                "Unsupported lockfile version {}",
+                lockfile.version
+            )));
+        }
         Ok(lockfile)
     }
 
     pub fn save(&self, path: &Path) -> HutResult<()> {
         let content = toml::to_string_pretty(self)?;
-        std::fs::write(path, content)?;
+        use std::io::Write;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut stage = tempfile::NamedTempFile::new_in(parent)?;
+        stage.write_all(content.as_bytes())?;
+        stage.persist(path).map_err(|error| error.error)?;
         Ok(())
     }
 
@@ -86,14 +109,14 @@ mod tests {
     #[test]
     fn new_lockfile_is_empty() {
         let lf = Lockfile::new();
-        assert_eq!(lf.version, 1);
+        assert_eq!(lf.version, CURRENT_LOCK_VERSION);
         assert!(lf.packages.is_empty());
     }
 
     #[test]
     fn default_is_same_as_new() {
         let lf = Lockfile::default();
-        assert_eq!(lf.version, 1);
+        assert_eq!(lf.version, CURRENT_LOCK_VERSION);
         assert!(lf.packages.is_empty());
     }
 
@@ -160,7 +183,7 @@ mod tests {
         assert!(path.exists());
 
         let loaded = Lockfile::load(&path).unwrap();
-        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.version, CURRENT_LOCK_VERSION);
         assert_eq!(loaded.packages.len(), 2);
 
         let foo = loaded.get("libfoo").unwrap();
@@ -177,7 +200,7 @@ mod tests {
     #[test]
     fn load_nonexistent_file_returns_empty() {
         let lf = Lockfile::load(std::path::Path::new("/nonexistent/path/hut.lock")).unwrap();
-        assert_eq!(lf.version, 1);
+        assert_eq!(lf.version, CURRENT_LOCK_VERSION);
         assert!(lf.packages.is_empty());
     }
 

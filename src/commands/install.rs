@@ -1,49 +1,32 @@
-// ── cmd_install ──────────────────────────────────────────────────────────────
-
-
 use colored::Colorize;
 
+use crate::commands::cache_dir;
 use hut::config::HutConfig;
 use hut::error::HutResult;
-use hut::lockfile::{LockedPackage, Lockfile};
-
-use crate::commands::{
-    cache_dir,
-    lockfile_path,
-};
+use hut::index::PackagesIndex;
+use hut::lockfile::Lockfile;
+use hut::resolver::resolve_and_lock_dependencies;
 
 pub fn cmd_install() -> HutResult<()> {
-    let (config, _config_path) = HutConfig::find()?;
-    let lock_path = lockfile_path();
-    let mut lockfile = Lockfile::load(&lock_path)?;
+    let (config, config_path) = HutConfig::find()?;
+    let lock_path = config_path.with_file_name("hut.lock");
+    let lockfile = Lockfile::load(&lock_path)?;
 
     if config.dependencies.is_empty()
         && config.build_dependencies.is_empty()
         && config.test_dependencies.is_empty()
     {
+        if lock_path.is_file() {
+            Lockfile::new().save(&lock_path)?;
+        }
         println!("{}", "No dependencies to install.".dimmed());
         return Ok(());
     }
 
-    let index = hut::index::PackagesIndex::load_builtin()?;
-    let cache = cache_dir();
-
-    // Resolve all dependencies using local index
+    let index = PackagesIndex::load_builtin()?;
     println!("{} dependencies...", "Resolving".bold().cyan());
-    let resolved = hut::resolver::resolve_dependencies(&config, &lockfile, &index, &cache)?;
-
-    // Update lockfile with resolved entries
-    for dep in &resolved {
-        let locked = LockedPackage {
-            name: dep.name.clone(),
-            version: dep.version.clone(),
-            source: dep.package.repository.clone().unwrap_or_default(),
-            integrity: String::new(),
-            resolved: dep.package.repository.clone().unwrap_or_default(),
-            dependencies: dep.package.dependencies.clone(),
-        };
-        lockfile.insert(locked);
-    }
+    let (resolved, lockfile) =
+        resolve_and_lock_dependencies(&config, &lockfile, &index, &cache_dir())?;
     lockfile.save(&lock_path)?;
 
     println!(
@@ -51,7 +34,5 @@ pub fn cmd_install() -> HutResult<()> {
         "Resolved".green().bold(),
         resolved.len().to_string().bold()
     );
-
-    // Packages are already fetched by the resolver; nothing more to do.
     Ok(())
 }

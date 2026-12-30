@@ -1,5 +1,4 @@
-// ── cmd_remove ──────────────────────────────────────────────────────────────
-
+use std::collections::BTreeSet;
 
 use colored::Colorize;
 
@@ -7,16 +6,12 @@ use hut::config::HutConfig;
 use hut::error::HutResult;
 use hut::lockfile::Lockfile;
 
-use crate::commands::lockfile_path;
-
 pub fn cmd_remove(pkg: &str) -> HutResult<()> {
     let (mut config, config_path) = HutConfig::find()?;
-
-    let removed = config.dependencies.remove(pkg).is_some()
-        || config.build_dependencies.remove(pkg).is_some()
-        || config.test_dependencies.remove(pkg).is_some();
-
-    if !removed {
+    let direct = config.dependencies.remove(pkg).is_some();
+    let build = config.build_dependencies.remove(pkg).is_some();
+    let test = config.test_dependencies.remove(pkg).is_some();
+    if !(direct || build || test) {
         eprintln!(
             "{} '{}' is not a dependency of this project.",
             "info:".yellow().bold(),
@@ -25,24 +20,33 @@ pub fn cmd_remove(pkg: &str) -> HutResult<()> {
         return Ok(());
     }
 
-    config.save(&config_path)?;
-    println!(
-        "{} {} removed from hut.toml",
-        "Removed".green().bold(),
-        pkg.bold()
-    );
-
-    // Remove from lockfile
-    let lock_path = lockfile_path();
+    let lock_path = config_path.with_file_name("hut.lock");
     let mut lockfile = Lockfile::load(&lock_path)?;
-    lockfile.remove(pkg);
-    lockfile.save(&lock_path)?;
+    let mut pending = config
+        .dependencies
+        .keys()
+        .chain(config.build_dependencies.keys())
+        .chain(config.test_dependencies.keys())
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut retained = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if retained.insert(name.clone()) {
+            if let Some(pin) = lockfile.get(&name) {
+                pending.extend(pin.dependencies.keys().cloned());
+            }
+        }
+    }
 
-    println!(
-        "{} {} removed from hut.lock",
-        "Removed".green().bold(),
-        pkg.bold()
-    );
-
+    config.save(&config_path)?;
+    if lock_path.is_file() {
+        if lockfile.version >= 2 {
+            lockfile.packages.retain(|name, _| retained.contains(name));
+        } else if !retained.contains(pkg) {
+            lockfile.remove(pkg);
+        }
+        lockfile.save(&lock_path)?;
+    }
+    println!("{} {} from hut.toml", "Removed".green().bold(), pkg.bold());
     Ok(())
 }

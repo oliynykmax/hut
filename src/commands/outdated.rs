@@ -1,48 +1,33 @@
-// ── cmd_outdated ──────────────────────────────────────────────────────────────
-
-
 use colored::Colorize;
 
+use crate::commands::cache_dir;
 use hut::config::HutConfig;
 use hut::error::HutResult;
+use hut::index::PackagesIndex;
 use hut::lockfile::Lockfile;
-
-use crate::commands::lockfile_path;
+use hut::resolver::outdated_dependencies;
 
 pub fn cmd_outdated() -> HutResult<()> {
-    let (config, _config_path) = HutConfig::find()?;
-    let lock_path = lockfile_path();
-    let lockfile = Lockfile::load(&lock_path)?;
-    let index = hut::index::PackagesIndex::load_builtin()?;
+    let (config, config_path) = HutConfig::find()?;
+    let lockfile = Lockfile::load(&config_path.with_file_name("hut.lock"))?;
+    let index = PackagesIndex::load_builtin()?;
+    let updates = outdated_dependencies(&config, &lockfile, &index, &cache_dir())?;
 
-    let mut found_outdated = false;
-
-    for (name, _constraint) in config
-        .dependencies
-        .iter()
-        .chain(config.build_dependencies.iter())
-        .chain(config.test_dependencies.iter())
-    {
-        let current = lockfile.get(name).map(|l| l.version.as_str());
-
-        if let Some(_entry) = index.find(name) {
-            let is_outdated = current.is_none(); // Simple: if not locked, it's "outdated"
-            if is_outdated {
-                found_outdated = true;
-                let current_display = current.unwrap_or("none");
-                println!(
-                    "{} {} → repo: {}",
-                    name.bold(),
-                    current_display.red(),
-                    index.find(name).unwrap().repo.dimmed()
-                );
-            }
-        }
-    }
-
-    if !found_outdated {
+    if updates.is_empty() {
         println!("{}", "All dependencies are up to date.".green());
     }
-
+    for update in updates {
+        println!(
+            "{} {} → {}{}",
+            update.name.bold(),
+            update.current.as_deref().unwrap_or("none").red(),
+            update.available.green(),
+            if update.revision_changed {
+                " (new commit)"
+            } else {
+                ""
+            },
+        );
+    }
     Ok(())
 }

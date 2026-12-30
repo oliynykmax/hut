@@ -1,0 +1,301 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use hut::lockfile::Lockfile;
+use tempfile::TempDir;
+
+struct Fixture {
+    root: TempDir,
+    project: PathBuf,
+    index: PathBuf,
+    cache: PathBuf,
+}
+
+impl Fixture {
+    fn new(index: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("app");
+        let index_path = root.path().join("config/hut/packages.toml");
+        let cache = root.path().join("cache/hut/cache");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(index_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(root.path().join("repos")).unwrap();
+        fs::write(&index_path, index).unwrap();
+
+        let fixture = Self {
+            root,
+            project,
+            index: index_path,
+            cache,
+        };
+        let rewrite = format!(
+            "url.file://{}/repos/.insteadOf",
+            fixture.root.path().display()
+        );
+        fixture.git(
+            fixture.root.path(),
+            &[
+                "config",
+                "--global",
+                &rewrite,
+                "https://github.com/fixtures/",
+            ],
+        );
+        fixture
+    }
+
+    fn isolate(&self, command: &mut Command) {
+        command
+            .env(
+                "XDG_CONFIG_HOME",
+                self.index.parent().unwrap().parent().unwrap(),
+            )
+            .env("XDG_CACHE_HOME", self.root.path().join("cache"))
+            .env("GIT_CONFIG_GLOBAL", self.root.path().join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .env("CARGO_TERM_COLOR", "never")
+            .env_remove("CC")
+            .env_remove("CXX");
+    }
+
+    fn git(&self, dir: &Path, args: &[&str]) -> String {
+        let mut command = Command::new("git");
+        self.isolate(&mut command);
+        let output = command
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Hut Fixture",
+                "-c",
+                "user.email=hut@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", stderr(&output));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn repo(&self, name: &str) -> PathBuf {
+        let path = self.root.path().join("repos").join(format!("{name}.git"));
+        fs::create_dir(&path).unwrap();
+        self.git(&path, &["init", "-q", "-b", "trunk"]);
+        path
+    }
+
+    fn commit(&self, repo: &Path) -> String {
+        self.git(repo, &["add", "."]);
+        self.git(repo, &["commit", "-qm", "fixture"]);
+        self.git(repo, &["rev-parse", "HEAD"])
+    }
+
+    fn manifest(&self, rest: &str) {
+        fs::write(
+            self.project.join("hut.toml"),
+            format!("[package]\nname = \"app\"\nversion = \"1.0.0\"\n{rest}"),
+        )
+        .unwrap();
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hut"));
+        self.isolate(&mut command);
+        command.current_dir(&self.project).args(args);
+        command
+    }
+
+    fn hut(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn success(&self, args: &[&str]) -> String {
+        let output = self.hut(args);
+        assert!(output.status.success(), "hut {args:?}: {}", stderr(&output));
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn failure(&self, args: &[&str], message: &str) {
+        let output = self.hut(args);
+        assert!(
+            !output.status.success(),
+            "hut {args:?} unexpectedly succeeded"
+        );
+        assert!(
+            stderr(&output).contains(message),
+            "hut {args:?} expected {message:?}: {}",
+            stderr(&output)
+        );
+    }
+
+    fn lock(&self) -> Lockfile {
+        Lockfile::load(&self.project.join("hut.lock")).unwrap()
+    }
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+const INDEX: &str = "[packages.demo]\nrepo = \"fixtures/demo\"\n";
+
+#[test]
+fn rejects_invalid_and_unmatched_constraints_but_uses_default_branch_when_unconstrained() {
+    let fixture = Fixture::new(INDEX);
+    let repo = fixture.repo("demo");
+    fs::write(repo.join("value.h"), "#define VALUE 11\n").unwrap();
+    let commit = fixture.commit(&repo);
+
+    fixture.manifest("[dependencies]\ndemo = \"broken requirement\"\n");
+    fixture.failure(&["install"], "invalid version constraint");
+    fixture.manifest("[dependencies]\ndemo = \"^9\"\n");
+    fixture.failure(&["install"], "Version not found");
+
+    fixture.manifest("[dependencies]\ndemo = \"*\"\n");
+    fixture.success(&["install"]);
+    assert_eq!(fixture.lock().get("demo").unwrap().source, commit);
+}
+
+#[test]
+fn checks_all_transitive_requirements_and_chooses_a_common_version() {
+    let fixture = Fixture::new(
+        "[packages.bridge]\nrepo = \"fixtures/bridge\"\n[packages.demo]\nrepo = \"fixtures/demo\"\n",
+    );
+    let demo = fixture.repo("demo");
+    fs::write(demo.join("value.h"), "1").unwrap();
+    fixture.commit(&demo);
+    fixture.git(&demo, &["tag", "v1.0.0"]);
+    fs::write(demo.join("value.h"), "2").unwrap();
+    fixture.commit(&demo);
+    fixture.git(&demo, &["tag", "v2.0.0"]);
+
+    let bridge = fixture.repo("bridge");
+    fs::write(
+        bridge.join("hut.toml"),
+        "[package]\nname = \"bridge\"\nversion = \"1.0.0\"\n[dependencies]\ndemo = \"^1\"\n",
+    )
+    .unwrap();
+    fixture.commit(&bridge);
+    fixture.git(&bridge, &["tag", "v1.0.0"]);
+
+    fixture.manifest("[dependencies]\nbridge = \"^1\"\ndemo = \"^2\"\n");
+    fixture.failure(&["install"], "demo");
+    assert!(!fixture.project.join("hut.lock").exists());
+
+    fixture.manifest("[dependencies]\nbridge = \"^1\"\ndemo = \">=1\"\n");
+    fixture.success(&["install"]);
+    assert_eq!(fixture.lock().get("demo").unwrap().version, "v1.0.0");
+}
+
+#[test]
+fn replays_annotated_tag_after_it_moves_and_checks_cached_content() {
+    let fixture = Fixture::new(INDEX);
+    let repo = fixture.repo("demo");
+    fs::write(repo.join("value.h"), "#define VALUE 11\n").unwrap();
+    let original = fixture.commit(&repo);
+    fixture.git(&repo, &["tag", "-am", "release", "v1.0.0"]);
+    fixture.manifest("[dependencies]\ndemo = \"^1\"\n");
+
+    fixture.success(&["install"]);
+    let lock = fixture.lock();
+    let pin = lock.get("demo").unwrap();
+    assert_eq!(pin.source, original);
+    assert_eq!(pin.integrity.len(), 64);
+
+    fs::write(repo.join("value.h"), "#define VALUE 22\n").unwrap();
+    fixture.commit(&repo);
+    fixture.git(&repo, &["tag", "-fam", "moved release", "v1.0.0"]);
+    fixture.success(&["install"]);
+
+    fs::remove_dir_all(&fixture.cache).unwrap();
+    fixture.success(&["install"]);
+    let replayed = fixture.lock();
+    assert_eq!(replayed.get("demo").unwrap().source, original);
+    assert_eq!(replayed.get("demo").unwrap().integrity, pin.integrity);
+    let header = walkdir::WalkDir::new(&fixture.cache)
+        .into_iter()
+        .filter_map(Result::ok)
+        .find(|entry| entry.file_name() == "value.h")
+        .unwrap()
+        .into_path();
+    assert_eq!(fs::read_to_string(&header).unwrap(), "#define VALUE 11\n");
+
+    fs::write(header, "#define VALUE 99\n").unwrap();
+    fixture.failure(&["install"], "integrity");
+}
+
+#[test]
+fn reports_and_updates_only_a_compatible_version() {
+    let fixture = Fixture::new(INDEX);
+    let repo = fixture.repo("demo");
+    fs::write(repo.join("value.h"), "1").unwrap();
+    fixture.commit(&repo);
+    fixture.git(&repo, &["tag", "v1.0.0"]);
+    fixture.manifest("[dependencies]\ndemo = \"^1\"\n");
+    fixture.success(&["install"]);
+
+    fs::write(repo.join("value.h"), "2").unwrap();
+    let patch = fixture.commit(&repo);
+    fixture.git(&repo, &["tag", "v1.0.1"]);
+    fs::write(repo.join("value.h"), "3").unwrap();
+    fixture.commit(&repo);
+    fixture.git(&repo, &["tag", "v2.0.0"]);
+
+    let outdated = fixture.success(&["outdated"]);
+    assert!(outdated.contains("v1.0.0") && outdated.contains("v1.0.1"));
+    assert!(!outdated.contains("v2.0.0"));
+    fixture.success(&["update", "demo"]);
+    assert_eq!(fixture.lock().get("demo").unwrap().source, patch);
+    assert!(fixture.success(&["outdated"]).contains("up to date"));
+}
+
+#[test]
+fn links_an_unindexed_library_with_live_headers_and_sources() {
+    let fixture = Fixture::new("[packages]");
+    let linked = fixture.root.path().join("local");
+    fs::create_dir_all(linked.join("custom-include")).unwrap();
+    fs::create_dir(linked.join("library")).unwrap();
+    fs::write(
+        linked.join("hut.toml"),
+        "[package]\nname = \"local\"\nversion = \"1.0.0\"\n[build]\nkind = \"library\"\nsources = [\"library/*.c\"]\ninclude-dirs = [\"custom-include\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        linked.join("custom-include/local.h"),
+        "int local_value(void);\n",
+    )
+    .unwrap();
+    let source = linked.join("library/value.c");
+    fs::write(
+        &source,
+        "#include \"local.h\"\nint local_value(void) {return 11;}\n",
+    )
+    .unwrap();
+    fixture.manifest("");
+    fs::create_dir(fixture.project.join("src")).unwrap();
+    fs::write(
+        fixture.project.join("src/main.c"),
+        "#include \"local.h\"\nint main(void) {return local_value();}\n",
+    )
+    .unwrap();
+
+    fixture.success(&["link", linked.to_str().unwrap()]);
+    fixture.success(&["add", "local"]);
+    fixture.success(&["install"]);
+    fixture.success(&["build"]);
+    let app = fixture.project.join("target/debug/app");
+    assert_eq!(Command::new(&app).status().unwrap().code(), Some(11));
+
+    fs::write(
+        &source,
+        "#include \"local.h\"\nint local_value(void) {return 22;}\n",
+    )
+    .unwrap();
+    fixture.success(&["build"]);
+    assert_eq!(Command::new(&app).status().unwrap().code(), Some(22));
+    assert_eq!(fs::read_dir(&linked).unwrap().count(), 3);
+
+    fixture.success(&["unlink", "local"]);
+    fixture.failure(&["install"], "local");
+}
