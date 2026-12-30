@@ -299,3 +299,101 @@ fn links_an_unindexed_library_with_live_headers_and_sources() {
     fixture.success(&["unlink", "local"]);
     fixture.failure(&["install"], "local");
 }
+
+#[test]
+fn rejects_changed_transitive_inputs_without_falling_back_to_an_older_parent() {
+    let fixture = Fixture::new(&format!(
+        "{INDEX}[packages.bridge]\nrepo='fixtures/bridge'\n"
+    ));
+    let demo = fixture.repo("demo");
+    fs::create_dir(demo.join("build")).unwrap();
+    fs::write(demo.join("build/config.h"), "#define ORIGINAL 1").unwrap();
+    fixture.commit(&demo);
+    fixture.git(&demo, &["tag", "v1.0.0"]);
+    let bridge = fixture.repo("bridge");
+    fs::write(bridge.join("value.h"), "").unwrap();
+    fixture.commit(&bridge);
+    fixture.git(&bridge, &["tag", "v1.0.0"]);
+    fs::write(
+        bridge.join("hut.toml"),
+        "[package]\nname='bridge'\nversion='1.1.0'\n[dependencies]\ndemo='^1'\n",
+    )
+    .unwrap();
+    fixture.commit(&bridge);
+    fixture.git(&bridge, &["tag", "v1.1.0"]);
+    fixture.manifest("[dependencies]\nbridge='^1'\n");
+    fixture.success(&["install"]);
+    let header = walkdir::WalkDir::new(&fixture.cache)
+        .into_iter()
+        .filter_map(Result::ok)
+        .find(|entry| entry.file_name() == "config.h")
+        .unwrap()
+        .into_path();
+    fs::write(header, "#define ORIGINAL 0").unwrap();
+    fixture.failure(&["install"], "integrity mismatch");
+    assert_eq!(fixture.lock().get("bridge").unwrap().version, "v1.1.0");
+}
+
+#[test]
+fn remote_manifest_scripts_do_not_run_as_local_recipes() {
+    let fixture = Fixture::new(INDEX);
+    let demo = fixture.repo("demo");
+    fs::write(
+        demo.join("hut.toml"),
+        "[package]\nname='demo'\nversion='1.0.0'\n[scripts]\nbuild='exit 9'\n",
+    )
+    .unwrap();
+    fixture.commit(&demo);
+    fixture.manifest("[dependencies]\ndemo='*'\n");
+    fixture.success(&["install"]);
+}
+
+#[test]
+fn build_pins_and_links_libraries_before_their_transitive_dependencies() {
+    let fixture = Fixture::new(&format!(
+        "{INDEX}sources=['answer.c']\n[packages.wrapper]\nrepo='fixtures/wrapper'\nsources=['wrap.c']\n"
+    ));
+    let demo = fixture.repo("demo");
+    fs::write(demo.join("answer.c"), "int answer(void){return 42;}").unwrap();
+    fixture.commit(&demo);
+    let wrapper = fixture.repo("wrapper");
+    fs::write(
+        wrapper.join("hut.toml"),
+        "[package]\nname='wrapper'\nversion='1.0.0'\n[dependencies]\ndemo='*'\n",
+    )
+    .unwrap();
+    fs::write(
+        wrapper.join("wrap.c"),
+        "int answer(void); int wrap(void){return answer();}",
+    )
+    .unwrap();
+    fixture.commit(&wrapper);
+    fixture.manifest("[dependencies]\nwrapper='*'\n");
+    fs::write(
+        fixture.project.join("main.c"),
+        "int wrap(void); int main(void){return wrap()!=42;}",
+    )
+    .unwrap();
+    fixture.success(&["run"]);
+    assert_eq!(fixture.lock().packages.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_index_recipe_receives_both_selected_drivers() {
+    let fixture = Fixture::new(&format!(
+        r#"{INDEX}build = 'test "$CC" = gcc && test "$CXX" = g++'
+"#
+    ));
+    let demo = fixture.repo("demo");
+    fs::write(demo.join("value.h"), "").unwrap();
+    fixture.commit(&demo);
+    fixture.manifest("[build]\ncompiler='gcc'\n[dependencies]\ndemo='*'\n");
+    let result = fixture
+        .command(&["install"])
+        .env("CC", "clang")
+        .env("CXX", "clang++")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stderr(&result));
+}
