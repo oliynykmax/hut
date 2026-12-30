@@ -58,7 +58,6 @@ pub fn cmd_link(path: Option<&str>) -> HutResult<()> {
 }
 
 /// 13. `hut unlink <pkg>`
-
 pub fn cmd_unlink(pkg: &str) -> HutResult<()> {
     let link_target = package_cache_dir(&packages_dir(), pkg)?.join("linked");
 

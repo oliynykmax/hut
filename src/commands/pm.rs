@@ -35,7 +35,6 @@ pub fn cmd_publish() -> HutResult<()> {
 }
 
 /// 15. `hut pm <subcommand>`
-
 pub fn cmd_pm(sub: PmCommand) -> HutResult<()> {
     match sub {
         PmCommand::Cache => {

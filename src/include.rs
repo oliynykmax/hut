@@ -748,7 +748,7 @@ mod tests {
     fn test_find_single_header_at_root() {
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("only.h"), "// header").unwrap();
-        let found = find_single_header(&tmp.path());
+        let found = find_single_header(tmp.path());
         assert!(found.is_some());
         assert!(found.unwrap().ends_with("only.h"));
     }
@@ -757,7 +757,7 @@ mod tests {
     fn test_find_single_header_at_root_none() {
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("readme.txt"), "text").unwrap();
-        let found = find_single_header(&tmp.path());
+        let found = find_single_header(tmp.path());
         assert!(found.is_none());
     }
 

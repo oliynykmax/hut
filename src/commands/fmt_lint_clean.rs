@@ -170,7 +170,6 @@ pub fn cmd_lint() -> HutResult<()> {
 }
 
 /// 25. `hut clean` — remove build artifacts (target/)
-
 pub fn cmd_clean() -> HutResult<()> {
     let project_root = find_project_root()?;
     let target_dir = project_root.join("target");
