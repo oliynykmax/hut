@@ -1,106 +1,76 @@
 use std::collections::HashSet;
-use std::io::{Read, Seek, Write};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::{Instant, SystemTime};
 
 use colored::Colorize;
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use crate::config::HutConfig;
 use crate::error::{HutError, HutResult};
 use crate::flags;
 use crate::include;
-use crate::package::ResolvedDependency;
+use crate::package::{BuildKind, ResolvedDependency};
 
-// ---------------------------------------------------------------------------
-// Compiler detection
-// ---------------------------------------------------------------------------
+mod cache;
 
 pub const NAMED_COMPILERS: &[&str] = &["gcc", "clang", "ftlc"];
 
-/// Detected compiler toolchain
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-struct Compiler {
-    cc: String,  // e.g. "gcc", "clang"
-    cxx: String, // e.g. "g++", "clang++"
-    ar: String,  // e.g. "ar"
-    is_clang: bool,
+pub fn compiler_drivers(preference: &str) -> HutResult<(String, String)> {
+    if NAMED_COMPILERS.contains(&preference) {
+        if command_exists(preference) {
+            return Ok((preference.to_owned(), infer_cxx(preference)));
+        }
+        return Err(if preference == "ftlc" {
+            HutError::FtlcUnavailable
+        } else {
+            HutError::NoCompiler
+        });
+    }
+
+    let cc = compiler_from_env("CC")
+        .or_else(|| {
+            NAMED_COMPILERS
+                .iter()
+                .copied()
+                .chain(["cc"])
+                .find(|cmd| command_exists(cmd))
+                .map(str::to_owned)
+        })
+        .ok_or(HutError::NoCompiler)?;
+    let cxx = compiler_from_env("CXX").unwrap_or_else(|| infer_cxx(&cc));
+    Ok((cc, cxx))
 }
 
-fn detect_compiler(preference: &str) -> HutResult<Compiler> {
-    // 1. Environment variables always take priority
-    let cc_env = std::env::var("CC").ok();
-    let cxx_env = std::env::var("CXX").ok();
-
-    if let (Some(cc), Some(cxx)) = (&cc_env, &cxx_env) {
-        if command_exists(cc) && command_exists(cxx) {
-            return Ok(Compiler {
-                is_clang: cc.contains("clang"),
-                cc: cc.clone(),
-                cxx: cxx.clone(),
-                ar: detect_ar(),
-            });
-        }
-    }
-    if let Some(cc) = &cc_env {
-        if command_exists(cc) {
-            return Ok(Compiler {
-                is_clang: cc.contains("clang"),
-                cc: cc.clone(),
-                cxx: infer_cxx(cc),
-                ar: detect_ar(),
-            });
-        }
-    }
-
-    // 2. Explicit preference from hut.toml
-    let candidates: &[&str] = match preference {
-        "clang" => &["clang", "clang++"],
-        "gcc" => &["gcc", "g++"],
-        "ftlc" => &["ftlc"],
-        _ => NAMED_COMPILERS,
-    };
-    let fallback = (!NAMED_COMPILERS.contains(&preference)).then_some("cc");
-
-    for candidate in candidates.iter().copied().chain(fallback) {
-        if command_exists(candidate) {
-            let is_clang = candidate.contains("clang");
-            return Ok(Compiler {
-                is_clang,
-                cc: candidate.to_string(),
-                cxx: infer_cxx(candidate),
-                ar: detect_ar(),
-            });
-        }
-    }
-
-    if preference == "ftlc" {
-        Err(HutError::FtlcUnavailable)
-    } else {
-        Err(HutError::NoCompiler)
-    }
+fn compiler_from_env(variable: &str) -> Option<String> {
+    std::env::var(variable)
+        .ok()
+        .filter(|cmd| command_exists(cmd))
 }
 
 pub(crate) fn ftlc_driver(preference: &str) -> HutResult<Option<String>> {
-    match detect_compiler(preference) {
-        Ok(compiler) if is_ftlc_driver(&compiler.cc) => Ok(Some(compiler.cc)),
+    match compiler_drivers(preference) {
+        Ok((cc, _)) if is_ftlc_driver(&cc) => Ok(Some(cc)),
         Ok(_) | Err(HutError::NoCompiler) => Ok(None),
         Err(error) => Err(error),
     }
 }
 
 fn is_ftlc_driver(cmd: &str) -> bool {
-    Path::new(cmd).file_name().is_some_and(|name| name == "ftlc")
+    Path::new(cmd)
+        .file_stem()
+        .is_some_and(|name| name == "ftlc")
 }
 
-fn detect_ar() -> String {
-    if command_exists("ar") {
-        "ar".to_string()
-    } else if command_exists("llvm-ar") {
-        "llvm-ar".to_string()
+fn detect_ar() -> &'static str {
+    if command_exists("ar") || !command_exists("llvm-ar") {
+        "ar"
     } else {
-        "ar".to_string()
+        "llvm-ar"
     }
 }
 
@@ -108,40 +78,66 @@ fn command_exists(cmd: &str) -> bool {
     compiler_path(cmd).is_some()
 }
 
-fn compiler_path(cmd: &str) -> Option<Vec<u8>> {
-    Command::new("which")
-        .arg(cmd)
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| output.stdout)
+fn compiler_path(cmd: &str) -> Option<PathBuf> {
+    fn is_executable(path: &Path) -> bool {
+        let Ok(metadata) = path.metadata() else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+        }
+        metadata.is_file()
+    }
+
+    fn executable_path(path: PathBuf) -> Option<PathBuf> {
+        if is_executable(&path) {
+            return Some(path);
+        }
+        #[cfg(windows)]
+        if path.extension().is_none() {
+            let path = path.with_extension("exe");
+            if is_executable(&path) {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    let path = Path::new(cmd);
+    if path.components().count() > 1 || path.is_absolute() {
+        return executable_path(path.to_path_buf());
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .find_map(|dir| executable_path(dir.join(path)))
 }
 
 fn infer_cxx(cc: &str) -> String {
-    match cc {
-        "gcc" => "g++".to_string(),
-        "clang" => "clang++".to_string(),
-        "cc" => "c++".to_string(),
-        ftlc if is_ftlc_driver(ftlc) => ftlc.to_owned(),
-        other => {
-            if other.ends_with("gcc") {
-                other.replace("gcc", "g++")
-            } else if other.contains("clang") && !other.contains("++") {
-                format!("{other}++")
-            } else {
-                other.to_string()
-            }
-        }
+    if is_ftlc_driver(cc) {
+        return cc.to_owned();
     }
+    let path = Path::new(cc);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(cc);
+    let cxx = if let Some(prefix) = name.strip_suffix("gcc") {
+        format!("{prefix}g++")
+    } else if name == "cc" {
+        "c++".to_owned()
+    } else if name.contains("clang") && !name.contains("++") {
+        name.replacen("clang", "clang++", 1)
+    } else {
+        return cc.to_owned();
+    };
+    path.with_file_name(cxx).to_string_lossy().into_owned()
 }
 
-// ---------------------------------------------------------------------------
-// Collect source files
-// ---------------------------------------------------------------------------
-
 fn is_c_file(path: &Path) -> bool {
-    matches!(path.extension().and_then(|e| e.to_str()), Some("c"))
+    path.extension().is_some_and(|extension| extension == "c")
 }
 
 pub fn is_cpp_file(path: &Path) -> bool {
@@ -155,110 +151,174 @@ pub fn is_source_file(path: &Path) -> bool {
     is_c_file(path) || is_cpp_file(path)
 }
 
-/// Collect all .c / .cpp files from the configured source directories (or default "src/")
+fn collect_directory(dir: &Path, max_depth: usize) -> HutResult<Vec<PathBuf>> {
+    WalkDir::new(dir)
+        .max_depth(max_depth)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Ok(entry) if is_source_file(entry.path()) && entry.path().is_file() => {
+                Some(Ok(entry.into_path()))
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(HutError::Build(format!(
+                "Cannot scan sources: {error}"
+            )))),
+        })
+        .collect()
+}
+
+/// Collect C and C++ source files for a single target.
 pub fn collect_sources(config: &HutConfig, project_root: &Path) -> HutResult<Vec<PathBuf>> {
-    let source_dirs: Vec<&str> = vec!["src"];
-
-    let mut files: Vec<PathBuf> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-
-    for dir_name in &source_dirs {
-        let dir = project_root.join(dir_name);
-        if !dir.exists() {
-            continue;
+    let patterns = if config.build.sources.is_empty() {
+        &config.package.sources
+    } else {
+        &config.build.sources
+    };
+    let mut files = Vec::new();
+    if patterns.is_empty() {
+        let src = project_root.join("src");
+        if src.is_dir() {
+            files = collect_directory(&src, usize::MAX)?;
         }
+        if files.is_empty() {
+            files = collect_directory(project_root, 1)?;
+        }
+    }
 
-        for entry in WalkDir::new(&dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-        {
-            let path = entry.path().to_path_buf();
-            if is_source_file(&path) && seen.insert(path.clone()) {
+    for pattern in patterns {
+        let path = project_root.join(pattern);
+        if path.is_dir() {
+            files.extend(collect_directory(&path, usize::MAX)?);
+        } else if path.is_file() {
+            if is_source_file(&path) {
                 files.push(path);
             }
-        }
-    }
-
-    if files.is_empty() {
-        // Also check the project root itself for loose source files
-        for entry in WalkDir::new(project_root)
-            .max_depth(1)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-        {
-            let path = entry.path().to_path_buf();
-            if is_source_file(&path) && seen.insert(path.clone()) {
-                files.push(path);
+        } else if pattern.contains(['*', '?', '[']) {
+            let glob_pattern = if Path::new(pattern).is_absolute() {
+                pattern.clone()
+            } else {
+                format!(
+                    "{}{sep}{pattern}",
+                    glob::Pattern::escape(&project_root.to_string_lossy()),
+                    sep = std::path::MAIN_SEPARATOR
+                )
+            };
+            let options = glob::MatchOptions {
+                require_literal_separator: true,
+                ..glob::MatchOptions::new()
+            };
+            let matches = glob::glob_with(&glob_pattern, options).map_err(|error| {
+                HutError::Build(format!("Invalid source glob {pattern:?}: {error}"))
+            })?;
+            for path in matches {
+                let path = path.map_err(|error| {
+                    HutError::Build(format!("Cannot expand source glob {pattern:?}: {error}"))
+                })?;
+                if path.is_dir() {
+                    files.extend(collect_directory(&path, usize::MAX)?);
+                } else if is_source_file(&path) && path.is_file() {
+                    files.push(path);
+                }
             }
+        } else {
+            return Err(HutError::Build(format!(
+                "Source path {pattern:?} does not exist"
+            )));
         }
     }
 
-    let _ = config; // may be used later for per-package source config
-    Ok(files)
+    let mut seen = HashSet::new();
+    Ok(files
+        .into_iter()
+        .filter(|file| seen.insert(file.canonicalize().unwrap_or_else(|_| file.clone())))
+        .collect())
 }
 
-// ---------------------------------------------------------------------------
-// Output paths
-// ---------------------------------------------------------------------------
-
-fn output_dir(project_root: &Path, release: bool) -> PathBuf {
-    let profile = if release { "release" } else { "debug" };
-    project_root.join("target").join(profile)
+pub fn project_includes(
+    config: &HutConfig,
+    deps: &[ResolvedDependency],
+    project_root: &Path,
+) -> Vec<PathBuf> {
+    let explicit = config
+        .build
+        .include_dirs
+        .iter()
+        .chain(&config.package.includes)
+        .map(|dir| project_root.join(dir));
+    let defaults = ["include", "src"].map(|dir| project_root.join(dir));
+    let dependencies = include::resolve_includes(deps, project_root);
+    let mut seen = HashSet::new();
+    explicit
+        .chain(dependencies)
+        .chain(defaults.into_iter().filter(|dir| dir.is_dir()))
+        .filter(|dir| seen.insert(dir.clone()))
+        .collect()
 }
 
-fn object_dir(project_root: &Path, release: bool) -> PathBuf {
-    let profile = if release { "release" } else { "debug" };
-    project_root.join("target").join(profile)
-}
-
-fn source_to_object(source: &Path, project_root: &Path, release: bool) -> PathBuf {
-    let rel = source
-        .strip_prefix(project_root)
-        .unwrap_or(source.file_name().unwrap().as_ref());
-    let mut obj = object_dir(project_root, release).join(rel);
-    obj.set_extension("o");
-    obj
-}
-
-/// Check if an object artifact is newer than its source file (no recompilation needed).
-fn is_object_fresh(source: &Path, object: &Path) -> bool {
-    if !object.exists() {
-        return false;
+fn output_name(name: &str, kind: BuildKind) -> HutResult<String> {
+    if name.contains(['/', '\\', ':', '\0'])
+        || !matches!(
+            Path::new(name).components().next(),
+            Some(Component::Normal(_))
+        )
+        || (cfg!(windows) && name.ends_with(['.', ' ']))
+    {
+        return Err(HutError::Build(format!("Invalid target name {name:?}")));
     }
-    let src_modified = match std::fs::metadata(source).and_then(|m| m.modified()) {
-        Ok(t) => t,
-        Err(_) => return false,
-    };
-    let obj_modified = match std::fs::metadata(object).and_then(|m| m.modified()) {
-        Ok(t) => t,
-        Err(_) => return false,
-    };
-    obj_modified >= src_modified
+    Ok(match kind {
+        BuildKind::Executable => name.to_owned(),
+        BuildKind::StaticLib => format!("lib{name}.a"),
+        BuildKind::SharedLib if cfg!(windows) => format!("{name}.dll"),
+        BuildKind::SharedLib => format!("lib{name}{}", std::env::consts::DLL_SUFFIX),
+    })
 }
 
-// ---------------------------------------------------------------------------
-// Hut build (the only build system)
-// ---------------------------------------------------------------------------
-
-pub fn compiler_drivers(preference: &str) -> HutResult<(String, String)> {
-    let compiler = detect_compiler(preference)?;
-    Ok((compiler.cc, compiler.cxx))
+struct Object<'a> {
+    source: &'a Path,
+    path: PathBuf,
+    driver: &'a str,
+    flags: Vec<String>,
+    signature: [u8; 32],
 }
 
-pub fn project_includes(config: &HutConfig, deps: &[ResolvedDependency], root: &Path) -> Vec<PathBuf> {
-    let mut includes = include::resolve_includes(deps, root);
-    for dir in config.package.includes.iter().chain(&config.build.include_dirs) {
-        includes.push(root.join(dir));
-    }
-    for dir in ["include", "src"] {
-        let path = root.join(dir);
-        if path.is_dir() && !includes.contains(&path) {
-            includes.push(path);
+impl Object<'_> {
+    fn compile(&self, project_root: &Path) -> HutResult<()> {
+        let stamp = self.path.with_extension("compile");
+        let depfile = self.path.with_extension("d");
+        cache::remove(&stamp)?;
+        cache::remove(&depfile)?;
+        cache::remove(&self.path)?;
+
+        let relative = self
+            .source
+            .strip_prefix(project_root)
+            .unwrap_or(self.source);
+        println!(
+            "{} {}",
+            "   Compiling".bold().green(),
+            relative.display().to_string().dimmed()
+        );
+        let mut cmd = Command::new(self.driver);
+        cmd.arg("-c")
+            .arg(self.source)
+            .arg("-o")
+            .arg(&self.path)
+            .args(["-MMD", "-MF"])
+            .arg(&depfile)
+            .args(["-MT", "hut"]);
+        push_flags(&mut cmd, &self.flags, &self.path.with_extension("rsp"))?;
+        let started = SystemTime::now();
+        let failure = format!("Compilation of {} failed", self.source.display());
+        run_tool(&mut cmd, &failure, false)?;
+
+        if depfile.is_file() {
+            let mut file = File::create(stamp)?;
+            file.write_all(&self.signature)?;
+            file.set_modified(started)?;
         }
+        Ok(())
     }
-    includes
 }
 
 fn build(
@@ -266,80 +326,136 @@ fn build(
     deps: &[ResolvedDependency],
     project_root: &Path,
     release: bool,
-    compiler: &Compiler,
+    output_path: &Path,
+    cache_dir: &Path,
 ) -> HutResult<()> {
-    let all_includes = project_includes(config, deps, project_root);
-
-    // Collect source files
-    let sources = collect_sources(config, project_root)?;
-    if sources.is_empty() {
-        return Err(HutError::Build(
-            "No C/C++ source files found. Add .c or .cpp files to src/.".to_string(),
-        ));
-    }
-
-    // Prepare output directories
-    let obj_dir = object_dir(project_root, release);
-    let out_dir = output_dir(project_root, release);
-    std::fs::create_dir_all(&obj_dir)?;
-    std::fs::create_dir_all(&out_dir)?;
-
-    let mut successful_build_stamp = std::fs::File::options()
-        .read(true)
+    fs::create_dir_all(cache_dir)?;
+    let lock = File::options()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(out_dir.join(".hut-compiler"))?;
-    successful_build_stamp.lock()?;
+        .open(cache_dir.join("lock"))?;
+    lock.lock()?;
 
-    let mut previous_compiler = Vec::new();
-    successful_build_stamp.read_to_end(&mut previous_compiler)?;
-    let compiler_identity = serde_json::to_vec(&(
-        &compiler.cc,
-        &compiler.cxx,
-        compiler_path(&compiler.cc),
-        (compiler.cc != compiler.cxx).then(|| compiler_path(&compiler.cxx)),
-    ))?;
-    let compiler_matches = previous_compiler == compiler_identity;
-
-    let target_name = &config.package.name;
-
-    // Collect the global set of flags (used for linking and as a baseline).
-    let all_flags = flags::collect_flags(
-        config,
-        deps,
-        target_name,
-        &all_includes,
-        project_root, // dummy path for global flags
-        release,
-    );
-
-    // Determine if this is C++
-    let is_cpp = matches!(config.package.language.as_str(), "c++" | "cpp");
-
-    // Determine which files need recompilation (check .o freshness)
-    let mut fresh_files = Vec::new();
-    let mut stale_sources = Vec::new();
-
-    for source in &sources {
-        let obj_path = source_to_object(source, project_root, release);
-        if compiler_matches && is_object_fresh(source, &obj_path) {
-            fresh_files.push(obj_path);
-        } else {
-            stale_sources.push(source.clone());
-        }
+    let name = &config.package.name;
+    let kind = config.build.kind;
+    let sources = collect_sources(config, project_root)?;
+    let Some(first_source) = sources.first() else {
+        return Err(HutError::Build(
+            "No C/C++ source files found. Check the configured sources or add files to src/."
+                .to_string(),
+        ));
+    };
+    let cxx_source = sources.iter().find(|source| is_cpp_file(source));
+    let (cc, cxx) = compiler_drivers(&config.build.compiler)?;
+    let link_driver = match kind {
+        BuildKind::StaticLib => detect_ar(),
+        _ if cxx_source.is_some() => &cxx,
+        _ => &cc,
+    };
+    let uses_ftlc = (is_ftlc_driver(&cc) && sources.iter().any(|source| is_c_file(source)))
+        || (is_ftlc_driver(&cxx) && cxx_source.is_some());
+    if kind == BuildKind::SharedLib && uses_ftlc {
+        return Err(HutError::Build(format!(
+            "FTLC cannot build shared libraries. Select GCC or Clang to build {name:?}."
+        )));
     }
 
-    if !fresh_files.is_empty() {
+    let includes = project_includes(config, deps, project_root);
+    let cc_state = cache::tool_state(&cc);
+    let cxx_state = (cxx != cc).then(|| cache::tool_state(&cxx));
+    let compile_env = cache::environment(&[
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "SDKROOT",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "GCC_EXEC_PREFIX",
+        "COMPILER_PATH",
+    ]);
+    let objects: Vec<Object<'_>> = sources
+        .iter()
+        .map(|source| {
+            let (driver, state) = if is_cpp_file(source) {
+                (&cxx, cxx_state.as_ref().unwrap_or(&cc_state))
+            } else {
+                (&cc, &cc_state)
+            };
+            let source_key = hex::encode(Sha256::digest(source.as_os_str().as_encoded_bytes()));
+            let flags = flags::collect_flags(config, deps, name, &includes, source, release).cflags;
+            let signature = cache::signature((name, state, &flags, &compile_env))?;
+            Ok(Object {
+                source,
+                path: cache_dir.join(format!("{source_key}.o")),
+                driver,
+                flags,
+                signature,
+            })
+        })
+        .collect::<HutResult<_>>()?;
+
+    let stale: Vec<_> = objects
+        .iter()
+        .filter(|object| !cache::object_is_fresh(object))
+        .collect();
+    let cached = objects.len() - stale.len();
+    if cached > 0 {
         println!(
-            "{} {} file(s) cached (unchanged)",
-            "   Cached".bold().dimmed(),
-            fresh_files.len()
+            "{} {cached} file(s) cached (unchanged)",
+            "   Cached".bold().dimmed()
         );
     }
+    stale
+        .par_iter()
+        .try_for_each(|object| object.compile(project_root))?;
 
-    let output_path = out_dir.join(target_name);
-    if stale_sources.is_empty() && sources.iter().all(|s| is_object_fresh(s, &output_path)) {
+    let link_flags = if kind == BuildKind::StaticLib {
+        Vec::new()
+    } else {
+        let flags = flags::collect_flags(
+            config,
+            deps,
+            name,
+            &includes,
+            cxx_source.unwrap_or(first_source),
+            release,
+        );
+        flags.cflags.into_iter().chain(flags.ldflags).collect()
+    };
+    let libraries = cache::library_inputs(&link_flags, project_root);
+    let object_paths = objects
+        .iter()
+        .map(|object| &object.path)
+        .collect::<Vec<_>>();
+    let link_inputs = object_paths
+        .iter()
+        .copied()
+        .chain(libraries.iter())
+        .map(|path| cache::file_state(path))
+        .collect::<Vec<_>>();
+    let link_env = cache::environment(&[
+        "LIBRARY_PATH",
+        "SDKROOT",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "GCC_EXEC_PREFIX",
+        "COMPILER_PATH",
+    ]);
+    let signature = cache::signature((
+        name,
+        kind,
+        cache::tool_state(link_driver),
+        &link_flags,
+        link_inputs,
+        link_env,
+    ))?;
+    let stamp = cache_dir.join("link");
+    if stale.is_empty()
+        && output_path.is_file()
+        && cache::stamp_matches(
+            &stamp,
+            &cache::signature((signature, cache::file_state(output_path)))?,
+        )
+    {
         println!(
             "{} target(s) unchanged — nothing to do",
             "   Skipped".bold().dimmed()
@@ -347,180 +463,106 @@ fn build(
         return Ok(());
     }
 
-    successful_build_stamp.set_len(0)?;
-    successful_build_stamp.rewind()?;
-
-    // Compile stale source files in parallel using rayon
-    use rayon::prelude::*;
-
-    let compile_results: Vec<HutResult<PathBuf>> = stale_sources
-        .par_iter()
-        .map(|source| {
-            // Per-file compiler selection
-            let is_cpp_file = if is_c_file(source) {
-                false
-            } else if is_cpp_file(source) {
-                true
-            } else {
-                is_cpp
-            };
-            let compiler_exe = if is_cpp_file {
-                compiler.cxx.clone()
-            } else {
-                compiler.cc.clone()
-            };
-
-            let obj_path = source_to_object(source, project_root, release);
-
-            // Build per-file flags
-            let file_flags =
-                flags::collect_flags(config, deps, target_name, &all_includes, source, release);
-
-            if let Some(parent) = obj_path.parent() {
-                std::fs::create_dir_all(parent).ok();
-            }
-
-            let relative = source.strip_prefix(project_root).unwrap_or(source);
-
-            println!(
-                "{} {}",
-                "   Compiling".bold().green(),
-                relative.display().to_string().dimmed()
-            );
-
-            let mut cmd = Command::new(&compiler_exe);
-            cmd.arg("-c");
-            cmd.arg(source);
-            cmd.arg("-o");
-            cmd.arg(&obj_path);
-
-            if file_flags.total_len() > 32 * 1024 {
-                let rsp_path = obj_path.with_extension("rsp");
-                let rsp_content = file_flags
-                    .cflags
-                    .iter()
-                    .map(|f| escape_rsp_arg(f))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                std::fs::write(&rsp_path, &rsp_content).ok();
-                cmd.arg(format!("@{}", rsp_path.display()));
-            } else {
-                for flag in &file_flags.cflags {
-                    cmd.arg(flag);
+    cache::remove(&stamp)?;
+    let temp_dir = tempfile::tempdir_in(cache_dir)?;
+    let temp_output = temp_dir.path().join(output_path.file_name().unwrap());
+    let mut cmd = Command::new(link_driver);
+    let operation = match kind {
+        BuildKind::StaticLib => {
+            cmd.arg("rcs").arg(&temp_output);
+            "Archiving"
+        }
+        BuildKind::Executable | BuildKind::SharedLib => {
+            cmd.arg("-o").arg(&temp_output);
+            if kind == BuildKind::SharedLib {
+                if cfg!(target_os = "macos") {
+                    let install_name = format!(
+                        "@rpath/{}",
+                        output_path.file_name().unwrap().to_string_lossy()
+                    );
+                    cmd.args([
+                        "-dynamiclib",
+                        "-Xlinker",
+                        "-install_name",
+                        "-Xlinker",
+                        &install_name,
+                    ]);
+                } else {
+                    cmd.arg("-shared");
                 }
             }
-
-            let output = cmd
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .output()
-                .map_err(|e| {
-                    HutError::Build(format!("Failed to compile {}: {e}", source.display()))
-                })?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(HutError::Build(format!(
-                    "Compilation of {} failed:\n{stderr}",
-                    source.display()
-                )));
-            }
-
-            Ok(obj_path)
-        })
-        .collect();
-
-    // Collect results — abort on first error
-    let mut object_files: Vec<PathBuf> = fresh_files; // pre-load cached .o files
-    for result in compile_results {
-        match result {
-            Ok(obj) => object_files.push(obj),
-            Err(e) => return Err(e),
+            "Linking"
         }
-    }
+    };
+    println!("{operation:>11} {}", name.dimmed());
+    cmd.args(object_paths);
+    push_flags(&mut cmd, &link_flags, &temp_dir.path().join("link.rsp"))?;
+    run_tool(
+        &mut cmd,
+        &format!("{operation} {name:?} failed"),
+        is_ftlc_driver(link_driver),
+    )?;
 
-    // Link step
-    println!(
-        "{} {}",
-        "    Linking".bold().yellow(),
-        target_name.dimmed()
-    );
-
-    {
-        let linker_exe = if sources.iter().any(|s| is_cpp_file(s)) {
-            &compiler.cxx
-        } else {
-            &compiler.cc
-        };
-
-        let mut link_cmd = Command::new(linker_exe);
-        link_cmd.arg("-o");
-        link_cmd.arg(&output_path);
-        for obj in &object_files {
-            link_cmd.arg(obj);
-        }
-
-        // Use response file for linker flags if needed
-        if all_flags.total_len() > 32 * 1024 {
-            let rsp_path = output_path.with_extension("rsp");
-            let mut rsp_lines: Vec<String> = Vec::new();
-            for f in &all_flags.cflags {
-                rsp_lines.push(escape_rsp_arg(f));
-            }
-            for f in &all_flags.ldflags {
-                rsp_lines.push(escape_rsp_arg(f));
-            }
-            std::fs::write(&rsp_path, rsp_lines.join("\n")).ok();
-            link_cmd.arg(format!("@{}", rsp_path.display()));
-        } else {
-            for flag in &all_flags.cflags {
-                link_cmd.arg(flag);
-            }
-            for flag in &all_flags.ldflags {
-                link_cmd.arg(flag);
-            }
-        }
-
-        let link_output = link_cmd
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .map_err(|e| HutError::Build(format!("Failed to run linker: {e}")))?;
-
-        if !link_output.status.success() {
-            let stderr = String::from_utf8_lossy(&link_output.stderr);
-            return Err(HutError::Build(format!("Linking failed:\n{stderr}")));
-        }
-
-        // On Unix, make executable
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&output_path)?.permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&output_path, perms)?;
-        }
-    }
-
-    successful_build_stamp.write_all(&compiler_identity)?;
+    fs::rename(temp_output, output_path)?;
+    fs::write(
+        stamp,
+        cache::signature((signature, cache::file_state(output_path)))?,
+    )?;
     Ok(())
 }
 
-/// Escape an argument for use inside a GCC/Clang response file.
-/// Response files use whitespace and backslash escaping similar to the shell.
+fn run_tool(cmd: &mut Command, failure: &str, ftlc_link: bool) -> HutResult<()> {
+    let output = cmd.output().map_err(|error| {
+        HutError::Build(format!(
+            "{failure}. Could not run {}: {error}",
+            cmd.get_program().to_string_lossy()
+        ))
+    })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let hint = if ftlc_link && stderr.contains("FTLC does not support shared libraries") {
+        "\nBuild the library's sources into an FTLC static archive or select a native compiler such as GCC or Clang."
+    } else if ftlc_link
+        && (stderr.contains("not an object file produced by ftlc")
+            || stderr.contains("does not link prebuilt"))
+    {
+        "\nRebuild these inputs with FTLC or select a native compiler such as GCC or Clang."
+    } else {
+        ""
+    };
+    Err(HutError::Build(format!("{failure}:\n{stderr}{hint}")))
+}
+
+fn push_flags(cmd: &mut Command, flags: &[String], response_file: &Path) -> HutResult<()> {
+    let length: usize = flags.iter().map(|flag| flag.len() + 1).sum();
+    if length > 32 * 1024 {
+        let content = flags
+            .iter()
+            .map(|flag| escape_rsp_arg(flag))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(response_file, content)?;
+        cmd.arg(format!("@{}", response_file.display()));
+    } else {
+        cmd.args(flags);
+    }
+    Ok(())
+}
+
 fn escape_rsp_arg(arg: &str) -> String {
-    if arg.contains(' ') || arg.contains('\\') || arg.contains('"') {
+    if arg
+        .bytes()
+        .any(|byte| byte.is_ascii_whitespace() || b"\\\"'".contains(&byte))
+    {
         format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
-        arg.to_string()
+        arg.to_owned()
     }
 }
 
-// ---------------------------------------------------------------------------
-// Main entry point
-// ---------------------------------------------------------------------------
-
-/// Build the project at the given root directory.
+/// Build a single target at the current project root.
 pub fn build_project(
     config: &HutConfig,
     deps: &[ResolvedDependency],
@@ -528,53 +570,47 @@ pub fn build_project(
 ) -> HutResult<()> {
     let project_root = std::env::current_dir()
         .map_err(|e| HutError::Build(format!("Cannot get current directory: {e}")))?;
-
-    // Detect compiler
-    let compiler = detect_compiler(&config.build.compiler)?;
-
+    let artifact = output_name(&config.package.name, config.build.kind)?;
+    let target_dir = project_root.join("target");
+    let profile = if release { "release" } else { "debug" };
     let profile_color = if release {
         colored::Color::Yellow
     } else {
         colored::Color::BrightBlue
     };
-    let profile_name = if release { "release" } else { "debug" };
-    let build_start = std::time::Instant::now();
-
+    let output_dir = target_dir.join(profile);
+    let output = output_dir.join(&artifact);
+    let cache_dir = target_dir.join(".hut").join(profile).join(artifact);
+    let started = Instant::now();
     println!(
         "{} [{profile}] {} v{}",
         "   Building".bold().cyan(),
         config.package.name.bold(),
         config.package.version.dimmed(),
-        profile = profile_name.color(profile_color).bold()
+        profile = profile.color(profile_color).bold()
     );
 
-    build(config, deps, &project_root, release, &compiler)?;
-
-    let out_dir = output_dir(&project_root, release);
-    let binary = out_dir.join(&config.package.name);
-    let elapsed = build_start.elapsed();
+    fs::create_dir_all(output_dir)?;
+    build(config, deps, &project_root, release, &output, &cache_dir)?;
 
     println!(
         "{} [{profile}] target(s) in {:.2}s",
         "    Finished".bold().green(),
-        elapsed.as_secs_f64(),
-        profile = profile_name.color(profile_color).bold()
+        started.elapsed().as_secs_f64(),
+        profile = profile.color(profile_color).bold()
     );
-
-    if binary.exists() {
-        println!(
-            "  {} {}",
-            "Binary:".dimmed(),
-            binary.display().to_string().bold()
-        );
-    }
-
+    let label = if config.build.kind == BuildKind::Executable {
+        "Binary:"
+    } else {
+        "Library:"
+    };
+    println!(
+        "  {} {}",
+        label.dimmed(),
+        output.display().to_string().bold()
+    );
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -758,106 +794,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // output_dir / object_dir / source_to_object
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_output_dir_debug() {
-        let root = Path::new("/test/project");
-        let out = output_dir(root, false);
-        assert_eq!(out, Path::new("/test/project/target/debug"));
-    }
-
-    #[test]
-    fn test_output_dir_release() {
-        let root = Path::new("/test/project");
-        let out = output_dir(root, true);
-        assert_eq!(out, Path::new("/test/project/target/release"));
-    }
-
-    #[test]
-    fn test_object_dir() {
-        let root = Path::new("/test/project");
-        let obj = object_dir(root, false);
-        assert_eq!(obj, Path::new("/test/project/target/debug"));
-        let obj_rel = object_dir(root, true);
-        assert_eq!(obj_rel, Path::new("/test/project/target/release"));
-    }
-
-    #[test]
-    fn test_source_to_object() {
-        let root = Path::new("/test/project");
-        let source = Path::new("/test/project/src/main.c");
-        let obj = source_to_object(source, root, false);
-        assert_eq!(obj, Path::new("/test/project/target/debug/src/main.o"));
-    }
-
-    #[test]
-    fn test_source_to_object_release() {
-        let root = Path::new("/test/project");
-        let source = Path::new("/test/project/src/main.c");
-        let obj = source_to_object(source, root, true);
-        assert_eq!(obj, Path::new("/test/project/target/release/src/main.o"));
-    }
-
-    #[test]
-    fn test_source_to_object_outside_root() {
-        // When source is NOT under project_root, strip_prefix fails and
-        // source_to_object falls back to using the filename
-        let root = Path::new("/test/project");
-        let source = Path::new("/some/other/path/main.c");
-        let obj = source_to_object(source, root, false);
-        assert_eq!(obj, Path::new("/test/project/target/debug/main.o"));
-    }
-
-    #[test]
-    fn test_source_to_object_no_parent() {
-        // When source has no parent directory (just a filename)
-        let root = Path::new("/test/project");
-        let source = Path::new("main.c");
-        let obj = source_to_object(source, root, false);
-        assert_eq!(obj, Path::new("/test/project/target/debug/main.o"));
-    }
-
-    // -----------------------------------------------------------------------
-    // is_object_fresh
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_is_object_fresh_missing_object() {
-        let tmp = TempDir::new().unwrap();
-        let source = tmp.path().join("test.c");
-        let object = tmp.path().join("test.o");
-        std::fs::write(&source, "int x;").unwrap();
-        // Object doesn't exist yet
-        assert!(!is_object_fresh(&source, &object));
-    }
-
-    #[test]
-    fn test_is_object_fresh_object_newer() {
-        let tmp = TempDir::new().unwrap();
-        let source = tmp.path().join("test.c");
-        let object = tmp.path().join("test.o");
-        std::fs::write(&source, "int x;").unwrap();
-        std::fs::write(&object, "object").unwrap();
-        // Object created after source
-        assert!(is_object_fresh(&source, &object));
-    }
-
-    #[test]
-    fn test_is_object_fresh_source_newer() {
-        let tmp = TempDir::new().unwrap();
-        let source = tmp.path().join("test.c");
-        let object = tmp.path().join("test.o");
-        std::fs::write(&object, "object").unwrap();
-        // Brief sleep to ensure source is newer
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        std::fs::write(&source, "int x;").unwrap();
-        // Source modified after object
-        assert!(!is_object_fresh(&source, &object));
-    }
-
-    // -----------------------------------------------------------------------
     // infer_cxx
     // -----------------------------------------------------------------------
 
@@ -932,62 +868,13 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_detect_compiler_gcc_preference() {
-        // With "gcc" preference and gcc on PATH, should find gcc
-        let result = detect_compiler("gcc");
-        // On systems without gcc, this returns NoCompiler
-        match result {
-            Ok(compiler) => {
-                assert!(!compiler.cc.is_empty());
-                assert!(!compiler.is_clang || compiler.cc.contains("clang"));
-            }
-            Err(_) => {
-                // Acceptable: no gcc on this system
-            }
-        }
-    }
-
-    #[test]
-    fn test_detect_compiler_clang_preference() {
-        let result = detect_compiler("clang");
-        match result {
-            Ok(compiler) => {
-                assert!(!compiler.cc.is_empty());
-                // If preference is clang, we expect clang or fallback
-            }
-            Err(_) => {
-                // Acceptable if neither gcc nor clang exists
-            }
-        }
-    }
-
-    #[test]
-    fn test_detect_compiler_auto_preference() {
-        let result = detect_compiler("auto");
-        match result {
-            Ok(compiler) => {
-                assert!(!compiler.cc.is_empty());
-            }
-            Err(e) => {
-                // No compiler found
-                assert!(format!("{e}").contains("compiler"));
-            }
-        }
-    }
-
-    #[test]
-    fn test_detect_compiler_with_cc_env() {
-        // Set CC env var — should be picked up
-        unsafe { std::env::set_var("CC", "gcc"); }
-        let result = detect_compiler("auto");
-        unsafe { std::env::remove_var("CC"); }
-
-        match result {
-            Ok(compiler) => {
-                assert!(compiler.cc.contains("gcc") || compiler.cc.contains("cc"));
-            }
-            Err(_) => {
-                // gcc might not exist on PATH for command_exists check
+    fn test_explicit_compiler_drivers() {
+        for (cc, cxx) in [("gcc", "g++"), ("clang", "clang++"), ("ftlc", "ftlc")] {
+            if command_exists(cc) {
+                assert_eq!(
+                    compiler_drivers(cc).unwrap(),
+                    (cc.to_string(), cxx.to_string())
+                );
             }
         }
     }
