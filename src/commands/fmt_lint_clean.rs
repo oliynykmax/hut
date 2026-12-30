@@ -34,7 +34,9 @@ fn project_root_and_config() -> HutResult<(PathBuf, HutConfig)> {
 fn formatting_files(project_root: &Path, config: &HutConfig) -> HutResult<BTreeSet<PathBuf>> {
     let project_root = project_root.canonicalize()?;
     let generated = ["target", ".hut", ".git"].map(|dir| project_root.join(dir));
-    let is_generated = |path: &Path| generated.iter().any(|dir| path.starts_with(dir));
+    let is_project_file = |path: &Path| {
+        path.starts_with(&project_root) && !generated.iter().any(|dir| path.starts_with(dir))
+    };
 
     let mut candidates = Vec::new();
     for target in project_targets(config)? {
@@ -51,13 +53,16 @@ fn formatting_files(project_root: &Path, config: &HutConfig) -> HutResult<BTreeS
         .map(|dir| project_root.join(dir))
         .collect();
     for dir in include_dirs {
-        if is_generated(&dir) || !dir.is_dir() {
+        if !dir.is_dir() {
             continue;
         }
         let dir = dir.canonicalize()?;
+        if !is_project_file(&dir) {
+            continue;
+        }
         for entry in WalkDir::new(dir)
             .into_iter()
-            .filter_entry(|entry| !is_generated(entry.path()))
+            .filter_entry(|entry| is_project_file(entry.path()))
         {
             let entry =
                 entry.map_err(|error| HutError::Other(format!("Cannot scan headers: {error}")))?;
@@ -74,11 +79,9 @@ fn formatting_files(project_root: &Path, config: &HutConfig) -> HutResult<BTreeS
 
     let mut files = BTreeSet::new();
     for path in candidates {
-        if !is_generated(&path) {
-            let path = path.canonicalize()?;
-            if !is_generated(&path) {
-                files.insert(path);
-            }
+        let path = path.canonicalize()?;
+        if is_project_file(&path) {
+            files.insert(path);
         }
     }
     Ok(files)
